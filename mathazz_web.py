@@ -41,10 +41,26 @@ def _find_core_file():
     name = (os.environ.get("WEB_CORE_FILE") or "").strip()
     if name:
         return name if os.path.isabs(name) else os.path.join(HERE, name)
-    cands = [p for p in glob.glob(os.path.join(HERE, "MATHAZZ_AI_V*.py"))]
+    cands = glob.glob(os.path.join(HERE, "MATHAZZ_AI_V*.py"))
+    if not cands:                                   # any file name: detect the bot by its content
+        me = os.path.abspath(__file__)
+        for p in glob.glob(os.path.join(HERE, "*.py")):
+            if os.path.abspath(p) == me or os.path.getsize(p) < 200000:
+                continue
+            try:
+                with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                    txt = f.read()
+            except OSError:
+                continue
+            if "def chat_answer(" in txt and "BOT_TOKEN" in txt and "def main(" in txt:
+                cands.append(p)
     if not cands:
-        raise SystemExit("Bot file not found. Put MATHAZZ_AI_V*.py next to mathazz_web.py or set WEB_CORE_FILE.")
-    return max(cands, key=os.path.getmtime)
+        found = sorted(os.listdir(HERE))
+        raise SystemExit("Bot file not found in " + HERE + ". Files here: " + ", ".join(found[:40])
+                         + ". Upload the bot file next to mathazz_web.py or set WEB_CORE_FILE=<its file name>.")
+    best = max(cands, key=os.path.getmtime)
+    print("WEB: using bot file", os.path.basename(best))
+    return best
 
 
 def load_core():
