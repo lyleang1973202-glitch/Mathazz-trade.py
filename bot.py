@@ -4233,62 +4233,61 @@ def _age_txt(frames):
 
 
 def instant_dual_card(symbol, ctx, macro, micro):
+    """V30 compact dashboard: independent MICRO (M1/M5) and MACRO (H1/H4) tickets."""
     dec = ctx["dec"]
     icon = SYMBOLS_MAP[symbol]["icon"]
-    age = _age_txt(ctx["frames"])
-    head = f"⚡ <b>INSTANT</b> · {icon} <b>{symbol}</b>\n💵 <code>{fmt(ctx['live'], dec)}</code>" + (f" · 🕐 {age}" if age else "")
-    out = [head]
-    if macro and not macro.get("hard") and micro:
-        out.append("✅ <b>Macro + Micro agree</b>" if macro["direction"] == micro["direction"]
-                   else "⚠️ <b>Macro ≠ Micro</b> · scalp only, small lot")
-    out.append("━━━━━━━━━━━━━━━")
-    # ---------- SIGNAL 1 ----------
-    h1 = ctx["h1"]
-    h1_txt = {"BULLISH": "H1 Bullish", "BEARISH": "H1 Bearish"}.get(h1, "H1 Neutral")
-    out += ["🧭 <b>SIGNAL 1 · MACRO</b>", f"{h1_txt} · Entry M15", ""]
-    if not macro or macro.get("hard"):
-        out += [f"⛔ <b>NO MACRO ENTRY</b>", f"<i>{html.escape(str((macro or {}).get('why', 'No data')))}</i>"]
-    else:
-        d = macro["direction"]
-        dot, arrow = ("🟢", "📈") if d == "BUY" else ("🔴", "📉")
-        if macro["mode"] in ("NOW", "AT_LEVEL") and macro["ready"]:
-            title, where = f"{d} NOW", "Market"
-        elif macro["mode"] in ("NOW", "AT_LEVEL"):
-            title, where = f"{d} WATCH", "Level"
-        else:
-            title, where = f"{d} LIMIT", "Limit"
-        z0, z1 = macro["zone"]
-        ent = (f"{fmt(z0, dec)} – {fmt(z1, dec)}" if where == "Limit" else fmt(macro["entry"], dec))
-        lines = [f"📍 Entry  {ent}", f"🛑 SL     {fmt(macro['sl'], dec)}",
-                 f"✅ TP1    {fmt(macro['tp1'], dec)}  1:{macro['rr1']}"]
-        if macro.get("tp2") is not None:
-            lines.append(f"✅ TP2    {fmt(macro['tp2'], dec)}")
-        out += [f"{dot} <b>{title}</b> {arrow}", "<pre>" + "\n".join(lines) + "</pre>"]
-        out += [f"▫️ {html.escape(x)}" for x in macro["why"][:2]]
-    out.append("━━━━━━━━━━━━━━━")
-    # ---------- SIGNAL 2 ----------
-    out += ["⚡ <b>SIGNAL 2 · MICRO</b>"]
+    live = ctx.get("live")
+    h1, h4 = ctx.get("h1", "NEUTRAL"), ctx.get("h4", "NEUTRAL")
+    bias_icon = lambda x: "📈 Bullish" if x == "BULLISH" else "📉 Bearish" if x == "BEARISH" else "➖ Neutral"
+    out = [f"⚡️ <b>INSTANT DASHBOARD</b> · {icon} <b>{html.escape(symbol)}</b>",
+           f"💰 Live <code>{fmt(live, dec)}</code>", "━━━━━━━━━━━━━━"]
+
+    # MICRO — execution/scalping lane
+    out.append("⚡️ <b>MICRO · M1/M5</b>")
     if not micro:
-        out += ["<i>Micro data not enough (need M1/M5 candles)</i>"]
+        out.append("⚪ <b>WAIT</b> · M1/M5 data or valid levels unavailable")
     else:
-        g = {"A": "🔥 Grade A", "B": "👍 Grade B", "C": "⚠️ Grade C"}[micro["grade"]]
         d = micro["direction"]
         dot, arrow = ("🟢", "📈") if d == "BUY" else ("🔴", "📉")
         lv = micro["levels"]
-        out += [f"M5 / M1 scalp · {g}", "",
-                f"{dot} <b>{d} NOW</b> {arrow}",
-                "<pre>" + f"📍 Entry  {fmt(micro['entry'], dec)}  (Market)\n"
-                f"🛑 SL     {fmt(lv['sl'], dec)}\n"
-                f"✅ TP1    {fmt(lv['tp1'], dec)}  1:{lv['rr1']}\n"
-                f"✅ TP2    {fmt(lv['tp2'], dec)}" + "</pre>"]
-        if micro["chance"] is not None:
-            out += [f"🎯 <b>Chance to TP1 {micro['chance']}%</b> <i>(safe {micro['safe']}%)</i>",
-                    _cbar(micro["chance"], 10, (60, 45))]
+        out += [f"{dot} <b>INSTANT · {d}</b> {arrow}",
+                f"{icon} <b>{html.escape(symbol)}</b> · 💰 <code>{fmt(live, dec)}</code>",
+                "━━━━━━━━━━━━━━",
+                f"📍 Entry  <code>{fmt(micro['entry'], dec)}</code> (Market)",
+                f"🛑 SL  <code>{fmt(lv['sl'], dec)}</code>",
+                f"🎯 TP1  <code>{fmt(lv['tp1'], dec)}</code>",
+                f"🏆 TP2  <code>{fmt(lv['tp2'], dec)}</code>",
+                "━━━━━━━━━━━━━━",
+                f"👍 Grade <b>{html.escape(str(micro.get('grade', '—')))}</b> · MTF {micro.get('agree', 0)}/3 agree"]
+        if micro.get("chance") is not None:
+            out.append(f"🎯 Chance to TP1 <b>{micro['chance']}%</b>  <i>(safe {micro.get('safe') if micro.get('safe') is not None else '—'}%)</i>")
+            out.append(_cbar(micro["chance"], 10, (60, 45)))
         else:
-            out.append("🎯 Chance to TP1: not enough data")
-        if micro["grade"] == "C":
-            out.append("<i>⚠️ Weak setup · small lot · take TP1 fast</i>")
-    out += ["━━━━━━━━━━━━━━━", "<i>📋 Details = trend votes · reasons · full macro plan</i>", DISCLAIMER]
+            out.append("📊 TP1 probability: <i>not calibrated from sufficient historical samples</i>")
+    out += [f"🧭 H4 {bias_icon(h4)} · H1 {bias_icon(h1)}", "━━━━━━━━━━━━━━"]
+
+    # MACRO — higher-timeframe directional plan / M15 execution
+    out.append("🌍 <b>MACRO · H1/H4 · M15</b>")
+    if not macro or macro.get("hard"):
+        out.append(f"⚪ <b>NO MACRO ENTRY · WAIT</b>\n<i>{html.escape(str((macro or {}).get('why', 'No validated macro plan')))}</i>")
+    else:
+        d = macro["direction"]
+        dot, arrow = ("🟢", "📈") if d == "BUY" else ("🔴", "📉")
+        mode = macro.get("mode") or "LIMIT"
+        mode_label = "Market" if mode in ("NOW", "AT_LEVEL") else "Limit"
+        title = f"{d} NOW" if mode_label == "Market" and macro.get("ready") else f"{d} WATCH" if mode_label == "Market" else f"{d} LIMIT"
+        z0, z1 = macro.get("zone") or (macro.get("entry"), macro.get("entry"))
+        ent = f"{fmt(z0, dec)} – {fmt(z1, dec)}" if mode_label == "Limit" and z0 is not None and z1 is not None else fmt(macro.get("entry"), dec)
+        out += [f"{dot} <b>{title}</b> {arrow}",
+                f"📍 Entry  <code>{ent}</code> ({mode_label})",
+                f"🛑 SL  <code>{fmt(macro['sl'], dec)}</code>",
+                f"🎯 TP1  <code>{fmt(macro['tp1'], dec)}</code> · 1:{macro.get('rr1', '—')}"]
+        if macro.get("tp2") is not None:
+            out.append(f"🏆 TP2  <code>{fmt(macro['tp2'], dec)}</code>")
+        out += [f"🧭 H4 {bias_icon(h4)} · H1 {bias_icon(h1)}"]
+        for why in (macro.get("why") or [])[:2]:
+            out.append(f"▫️ {html.escape(str(why))}")
+    out += ["━━━━━━━━━━━━━━", "<i>📋 Details = full structure, votes, reasons and risk context</i>", DISCLAIMER]
     return "\n".join(out)
 
 
@@ -14537,6 +14536,7 @@ def v9_ai_reasoning(candidate):
 
 
 def _v9_alert_text(c, signal_id, event=None):
+    """V30 MICRO confirmation alert. Values remain sourced from the confirmed candidate."""
     sym = c["symbol"]
     dec = SYMBOLS_MAP[sym]["decimals"]
     regime, mtf = c.get("regime") or {}, c.get("mtf") or {}
@@ -14544,29 +14544,27 @@ def _v9_alert_text(c, signal_id, event=None):
     entry, sl, tp1 = float(c["entry"]), float(c["sl"]), float(c["tp1"])
     risk = max(abs(entry - sl), 1e-12)
     sign = 1 if direction == "BUY" else -1
-    tp2 = entry + sign * max(risk * 3.0, abs(tp1 - entry) * 1.5)
+    tp2 = float(c.get("tp2") or (entry + sign * max(risk * 3.0, abs(tp1 - entry) * 1.5)))
     invalidation = float(c.get("invalidation", sl))
     score = int(c.get("score", 0))
+    htf = mtf.get("bias") or "—"
     lines = [
-        f"✅ <b>INSTANT · {_a_side(direction)}</b>  (M5)",
-        f"{_a_symbol(sym)}",
+        "⚡️ <b>MICRO · M1/M5</b>",
+        f"✅ <b>INSTANT · {_a_side(direction)}</b>",
+        f"{_a_symbol(sym)} · 💰 <code>{entry:.{dec}f}</code>",
         _A_LINE,
-        f"📍 Entry  <code>{entry:.{dec}f}</code>",
+        f"📍 Entry  <code>{entry:.{dec}f}</code> (Market)",
         f"🛑 SL  <code>{sl:.{dec}f}</code>",
-        f"🎯 TP1  <code>{tp1:.{dec}f}</code> · 1:{abs(tp1 - entry) / risk:.1f}",
-        f"🏆 TP2  <code>{tp2:.{dec}f}</code> · 1:{abs(tp2 - entry) / risk:.1f}",
-    ]
-    if c.get("key_level_target") is not None:
-        lines.append(f"🧱 Level គោលដៅ  <code>{float(c['key_level_target']):.{dec}f}</code>")
-    lines += [
+        f"🎯 TP1  <code>{tp1:.{dec}f}</code> · 1:{abs(tp1-entry)/risk:.1f}",
+        f"🏆 TP2  <code>{tp2:.{dec}f}</code> · 1:{abs(tp2-entry)/risk:.1f}",
         _A_LINE,
-        f"📊 ពិន្ទុភស្តុតាង <b>{score}/100</b>  {_a_bar(score)}",
-        f"🧭 MTF {_a_bias(mtf.get('bias'))} · 🌊 {html.escape(str(regime.get('label', '—')))}",
+        f"📊 Quality <b>{score}/100</b>  {_a_bar(score)}",
+        f"🧭 MTF {html.escape(str(htf))} · 🌊 {html.escape(str(regime.get('label', '—')))}",
         f"✔️ {html.escape(str(c.get('confirmation_path') or 'Structure Confirmation'))}",
         _A_LINE,
-        ("❌ ចោល Setup បើ M5 បិទក្រោម " if direction == "BUY" else "❌ ចោល Setup បើ M5 បិទលើ ")
+        ("❌ Cancel if M5 closes below " if direction == "BUY" else "❌ Cancel if M5 closes above ")
         + f"<code>{invalidation:.{dec}f}</code>",
-        "⚠️ កុំដេញតាមបើតម្លៃរត់ឆ្ងាយពី Entry",
+        "⚠️ Do not chase if price has moved far from Entry",
         f"🆔 <code>{html.escape(signal_id)}</code>",
     ]
     return "\n".join(lines)
@@ -25225,6 +25223,21 @@ def _instant_monitor_event_text(symbol, event, direction, old, live, reason=""):
     icon, title, tail, _c = _PA_EVENT.get(event, ("🔔", str(event), "", None))
     kh = (_INSTANT_EVENT_STYLE.get(event) or ("", "", ""))[2]
     prev = old.get("direction") or direction
+
+    # MICRO TP alerts use the user's exact compact Khmer templates.
+    if event in ("TP1", "TP2"):
+        tp_title = "🎯 <b>ប៉ះ TP1 ✅</b>" if event == "TP1" else "🏆 <b>ប៉ះ TP2 · ចប់ជោគជ័យ 🎉</b>"
+        why = "ដល់គោលដៅ TP1" if event == "TP1" else "ដល់គោលដៅ TP2"
+        return "\n".join([
+            "⚡️ <b>MICRO</b> · M1/M5",
+            tp_title,
+            f"{_a_symbol(symbol)} · {_a_side(prev)}",
+            _A_LINE,
+            f"📍 Entry  {_a_px(old.get('entry'), dec)}",
+            f"💰 ឥឡូវ  {_a_px(live, dec)}",
+            f"📝 មូលហេតុ: {why}",
+        ])
+
     L = [f"{icon} <b>INSTANT · {title}</b>", f"{_a_symbol(symbol)} · {_a_side(prev)}", _A_LINE,
          _pa_ticket(old.get("entry"), old.get("sl"), old.get("tp1"), old.get("tp2"), dec)]
     if event == "REVERSAL":
@@ -25559,16 +25572,68 @@ _PG_PREV_ANALYZE_TEXT = _analyze_plan_text
 
 
 def _analyze_plan_text(symbol, kind, st, live, dec, reason=""):
-    text = _PG_PREV_ANALYZE_TEXT(symbol, kind, st, live, dec, reason)
-    g = _PG_LAST.get(symbol)
-    if kind not in ("NEAR", "ENTRY") or not g or time.time() - g.get("t", 0) > 900 or g.get("dir") != (st or {}).get("direction"):
-        return text
-    extra = _pg_gate_lines(g)
-    lines = text.split("\n")
-    at = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith("💰 Live")), None)
-    if at is None:
-        return text
-    return "\n".join(lines[:at] + extra + lines[at:])
+    """Compact Analyze alert with explicit grade, ticket and honest probability availability."""
+    st = st or {}
+    direction = st.get("direction", "WAIT")
+    dot, arrow = ("🟢", "📈") if direction == "BUY" else ("🔴", "📉")
+    gate = _PG_LAST.get(symbol) or {}
+    fresh_gate = time.time() - gate.get("t", 0) <= 900 and gate.get("dir") == direction
+    grade = gate.get("grade") if fresh_gate else st.get("grade")
+    grade = grade or "—"
+    score = gate.get("score") if fresh_gate else st.get("quality_score")
+    chance = st.get("chance", st.get("tp1_probability"))
+    safe = st.get("safe", st.get("tp1_safe_probability"))
+    # The database lifecycle record currently stores levels, not calibrated probabilities.
+    # Show N/A unless a real empirical probability is attached by the caller.
+    entry_mode = "Market" if st.get("status") == "LIVE" else "Limit"
+    status_titles = {
+        "NEAR": "APPROACHING ENTRY", "ENTRY": "BEST ENTRY · CONFIRMED",
+        "TP1": "TP1 HIT", "TP2": "TP2 HIT · SETUP COMPLETE",
+        "SL": "STOP LOSS HIT", "BE": "BREAK EVEN",
+        "CUT": "CUT · SETUP DETERIORATED", "CANCEL": "SETUP CANCELLED",
+    }
+    titles = {"NEAR": "👀", "ENTRY": "🎯", "TP1": "🎯", "TP2": "🏆",
+              "SL": "🛑", "BE": "🟰", "CUT": "✂️", "CANCEL": "❌"}
+    title = status_titles.get(kind, str(kind))
+    icon = titles.get(kind, "🔔")
+    lines = [
+        f"⚡️ <b>SIGNAL · ANALYZE</b>",
+        f"{icon} <b>{title}</b> · {dot} <b>{html.escape(str(direction))}</b> {arrow}",
+        f"{_a_symbol(symbol)} · 💰 {_a_px(live, dec)}",
+        f"👍 Grade <b>{html.escape(str(grade))}</b>" + (f" · Quality {int(score)}/100" if score is not None else ""),
+        "",
+        f"📍 Entry  {_a_px(st.get('entry'), dec)} ({entry_mode})",
+        f"🛑 SL     {_a_px(st.get('sl'), dec)}",
+        f"✅ TP1    {_a_px(st.get('tp1'), dec)}",
+        f"✅ TP2    {_a_px(st.get('tp2'), dec)}",
+        _A_LINE,
+        f"🎯 <b>Chance to TP1 {int(chance)}%</b> <i>(safe {int(safe)}%)</i>" if chance is not None and safe is not None else
+        "🎯 <b>Chance to TP1 —</b> <i>(not calibrated / insufficient samples)</i>",
+    ]
+    if chance is not None:
+        pct = max(0, min(100, int(chance)))
+        lines.append("🟩" * (pct // 10) + "⬜️" * (10 - pct // 10))
+    if kind in ("TP1", "TP2", "SL", "CUT", "CANCEL"):
+        lines.append({
+            "TP1": "✅ TP1 reached · consider protecting profit and managing toward TP2",
+            "TP2": "🏆 TP2 reached · setup complete",
+            "SL": "📉 Stop loss reached · setup closed; wait for a fresh setup",
+            "CUT": "✂️ Opposing structure held · consider closing/reducing exposure",
+            "CANCEL": "❌ Setup invalidated before entry · do not use the old Entry",
+        }[kind])
+    elif kind == "NEAR":
+        lines.append("⏳ Wait for M5/M15 confirmation before entry · do not chase")
+    elif kind == "ENTRY":
+        lines.append("✅ Directional M5/M15 structure confirmed · check spread and execution before entry")
+    if reason:
+        lines.append(f"📝 Reason: {_a_reason(reason)}")
+    lines += [_A_LINE, _pa_risk_line(st.get("entry"), st.get("sl"), st.get("tp1"), st.get("tp2"), dec),
+              _pa_live_line(symbol, direction, st.get("entry"), st.get("sl"), live, dec,
+                            show_r=kind in ("ENTRY", "TP1", "TP2", "SL", "BE", "CUT"))]
+    if fresh_gate and kind in ("NEAR", "ENTRY"):
+        lines.extend(_pg_gate_lines(gate))
+    return "\n".join(x for x in lines if x)
+
 
 
 # ---------------------------------------------------------------- /gate ------------------------------------------
@@ -25612,8 +25677,8 @@ def handle_update(update):
     return _PG_PREV_HANDLE_UPDATE(update)
 
 
-BUILD_VERSION = "V29.9 SIGNAL QUALITY GATE · " + BUILD_VERSION
-BUILD_LOG = [("V29.9", "Signal Quality Gate for Instant + Analyze (ICT/SMC/CRT/price-action confluence): conservative hard-fail veto on fresh signals / new plans only, Quality score + passes + flags in alerts, SIGNAL_GATE=STRICT|ADVISORY|OFF, /gate status. Fail-open; never creates signals, never moves levels, never touches open trades")] + BUILD_LOG
+BUILD_VERSION = "V30.0 MICRO-MACRO ALERTS · " + BUILD_VERSION
+BUILD_LOG = [("V30.0", "Redesigned Instant dashboard/confirmed alerts into distinct MICRO M1/M5 and MACRO H1/H4-M15 tickets; redesigned Analyze lifecycle alert with grade, entry mode, levels and honest calibrated TP1 probability display; standardized SL/TP/CUT/CANCEL event wording; no strategy, data, or level-generation changes"), ("V29.9", "Signal Quality Gate for Instant + Analyze (ICT/SMC/CRT/price-action confluence): conservative hard-fail veto on fresh signals / new plans only, Quality score + passes + flags in alerts, SIGNAL_GATE=STRICT|ADVISORY|OFF, /gate status. Fail-open; never creates signals, never moves levels, never touches open trades")] + BUILD_LOG
 
 
 # Start after all V29 wrappers have been defined.
