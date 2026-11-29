@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-MATHAZZ AI PRO · WEB DASHBOARD V31.0 (Instant + Lily 4K)
+MATHAZZ AI PRO · WEB DASHBOARD V31.2 (Instant + Lily 4K)
 =======================================
 The existing bot file is NOT modified. This file:
   1. imports the bot module (MATHAZZ_AI_V*.py) as a library,
   2. starts a small web server (standard library only) on $PORT in a background thread,
   3. then calls the bot's own main() so Telegram keeps working exactly as before.
 
-Railway start command:   python mathazz_web_V31.0.py
+Railway start command:   python mathazz_web_V31.1.py
 Required variable:       WEB_PASSWORD   (login password for the website)
 Optional variables:      WEB_CORE_FILE  (bot filename; default = newest MATHAZZ_AI_V*.py next to this file)
                          WEB_CHAT_ID    (Telegram id Lily uses for memory/target; default = first ADMIN_IDS)
@@ -595,7 +595,7 @@ def start_web():
 PAGE = r'''<!doctype html>
 <html lang="km"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>MATHAZZ AI PRO V30.7 · Instant + Lily TradingView</title>
+<title>MATHAZZ AI PRO V31.2 · Instant + Lily TradingView</title>
 <style>
 :root{--bg:#0b0e14;--panel:#131722;--panel2:#1b2030;--line:#2a2e39;--tx:#d1d4dc;--mut:#8a8f9c;--up:#26a69a;--dn:#ef5350;--acc:#2962ff;--gold:#f0b90b}
 *{box-sizing:border-box}html,body{height:100%;margin:0}
@@ -784,7 +784,7 @@ body.lily-mode #msgs{min-height:0}
  .dashnav{overflow-x:auto}.dashbtn{flex:0 0 auto}
 }
 
-/* V31.0 · Match the user's light dashboard reference. */
+/* V31.1 · Match the user's light dashboard reference. */
 body.instant-mode #sig{background:#fff;border:1px solid #e0e3e8;box-shadow:none;color:#172033;border-radius:18px}
 body.instant-mode #sig>.tabs{display:none}
 body.instant-mode #sigbody{max-width:none;width:100%;padding:12px 14px 14px;color:#172033}
@@ -804,7 +804,7 @@ body.instant-mode #sigbody{max-width:none;width:100%;padding:12px 14px 14px;colo
 .instant-note{text-align:left;margin-top:7px;color:#64748b;font-size:12px;line-height:1.5}
 @media(max-width:600px){.instant-levels{grid-template-columns:repeat(2,minmax(0,1fr))}.instant-level{min-height:76px}.instant-level span{font-size:clamp(20px,5.5vw,25px)}.instant-top-direction{font-size:20px}}
 
-/* V31.0 · 4K-ready Instant workspace: scalable typography, wide canvas, crisp cards. */
+/* V31.1 · 4K-ready Instant workspace: scalable typography, wide canvas, crisp cards. */
 .metric-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:18px 0}
 .metric{min-width:0;padding:16px 18px;border:1px solid #2b405b;border-radius:12px;background:linear-gradient(145deg,#17283e,#101c2d);display:flex;flex-direction:column;gap:7px}
 .metric b{font-size:11px;letter-spacing:.09em;color:#91a7c2;font-weight:750}
@@ -841,13 +841,46 @@ ul.rs{font-size:clamp(13px,.78vw,17px);line-height:1.9}
  .tabs{min-height:64px}
 }
 @media(max-width:900px){.metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.plan{grid-template-columns:repeat(2,minmax(0,1fr))}}
-/* Final V31.0 overrides keep the Instant screenshot layout intact at every viewport. */
-body.instant-mode #sig{background:#fff!important;border:1px solid #e0e3e8!important;box-shadow:none!important;border-radius:18px!important}
-body.instant-mode #sigbody{max-width:none!important;width:100%!important;padding:12px 14px 14px!important;color:#172033!important}
+/* V31.1 · Dark signal cards, preserving the reference layout and spacing. */
+body.instant-mode #sig{background:#0b1220!important;border:1px solid #263449!important;box-shadow:0 12px 34px rgba(0,0,0,.28)!important;border-radius:18px!important;color:#e5edf8!important}
+body.instant-mode #sigbody{max-width:none!important;width:100%!important;padding:12px 14px 16px!important;color:#e5edf8!important;overflow:visible!important;}
+body.instant-mode .instant-level{background:#172235!important;border:1px solid #26364d!important;box-shadow:inset 0 1px 0 rgba(255,255,255,.025)!important;}
+body.instant-mode .instant-level.entry{background:#172943!important;border-color:#29466d!important;}
+body.instant-mode .instant-level.entry b{color:#83b4ff!important;}
+body.instant-mode .instant-level.target{background:#132d2b!important;border-color:#24534d!important;}
+body.instant-mode .instant-level.target b{color:#5ee0bd!important;}
+body.instant-mode .instant-level.confidence{background:#342a17!important;border-color:#6a5122!important;}
+body.instant-mode .instant-level.confidence b,body.instant-mode .instant-level.confidence span{color:#ffc44d!important;}
+body.instant-mode .instant-level span{color:#f3f7ff!important;}
+body.instant-mode .instant-stopline{margin-top:10px;padding:11px 12px 8px!important;border-top:1px solid #334155!important;color:#fb7185!important;font-weight:750!important;min-height:38px;}
+body.instant-mode .instant-stopline strong{color:#f8fafc!important;}
+body.instant-mode .instant-top-direction.buy{color:#34d399!important}body.instant-mode .instant-top-direction.sell{color:#fb7185!important}body.instant-mode .instant-top-direction.wait{color:#cbd5e1!important}
+body.instant-mode .instant-note{color:#a9b8cc!important}
+
+
+/* V31.2 · Premium Dark Terminal details and six-card signal grid. */
+body.instant-mode .instant-levels{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:0 0 16px}
+body.instant-mode .instant-level{min-height:88px;padding:13px 15px;border-radius:12px;align-items:flex-start;justify-content:center}
+body.instant-mode .instant-level.stop{background:#351e2a!important;border-color:#713347!important}
+body.instant-mode .instant-level.stop b{color:#fb91a6!important}
+body.instant-mode .instant-level.stop span{color:#fff1f3!important}
+body.instant-mode .instant-detail-section{margin-top:15px;padding:15px 16px;border:1px solid #26384f;border-radius:13px;background:linear-gradient(145deg,#111e30,#0e1929)}
+body.instant-mode .instant-section-title{font-size:11px;font-weight:800;letter-spacing:.13em;color:#e7c878;margin-bottom:12px}
+body.instant-mode .instant-detail-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+body.instant-mode .instant-detail{min-width:0;padding:11px 12px;border-radius:9px;background:#17263a;border:1px solid #293d56;display:flex;flex-direction:column;gap:6px}
+body.instant-mode .instant-detail b,.instant-info-list b{font-size:10px;letter-spacing:.07em;color:#8fa4bf;font-weight:700}
+body.instant-mode .instant-detail span{font-size:14px;font-weight:650;color:#edf4ff;overflow-wrap:anywhere}
+body.instant-mode .instant-info-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+body.instant-mode .instant-info-list>div{display:flex;flex-direction:column;gap:6px;padding:10px 12px;background:#17263a;border:1px solid #293d56;border-radius:9px;min-width:0}
+body.instant-mode .instant-info-list span{font-size:13px;color:#e5edf8;overflow-wrap:anywhere;line-height:1.55}
+body.instant-mode .instant-analysis{font-size:13px;line-height:1.8;color:#c8d5e6;white-space:pre-wrap;overflow-wrap:anywhere}
+body.instant-mode .instant-footer{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:14px;padding:12px 3px 0;border-top:1px solid #26384f;color:#8fa4bf;font-size:10px;letter-spacing:.07em;font-weight:700}
+@media(max-width:900px){body.instant-mode .instant-detail-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){body.instant-mode .instant-levels{grid-template-columns:repeat(2,minmax(0,1fr))}body.instant-mode .instant-detail-grid,body.instant-mode .instant-info-list{grid-template-columns:1fr}}
 
 </style></head><body>
 <header>
- <div class="brand">MATHAZZ AI <small>V31.0 PRO</small></div>
+ <div class="brand">MATHAZZ AI <small>V31.2 PRO</small></div>
  <select id="sym"></select>
  <div class="tfs" id="tfs"></div>
  <div class="sp"></div>
@@ -971,7 +1004,7 @@ function listHtml(title,items){
 }
 function renderSignal(){
   const sg=S.sig||{},m=S.meta;let h='';
-  // V31.0 Instant: BUY/SELL replaces the old title; SL is the final line below five cards.
+  // V31.1 Instant: BUY/SELL replaces the old title; SL is the final line below five cards.
   if(S.mode==='instant'){
     const p=sg.plan||{};
     const rawDirection=String(sg.direction||p.direction||sg.status||'WAIT').toUpperCase();
@@ -987,10 +1020,57 @@ function renderSignal(){
     });
     const confidence=sg.confidence==null?'-':String(sg.confidence).includes('%')?sg.confidence:sg.confidence+'%';
     h+='<div class="instant-level confidence"><b>CONFIDENCE</b><span>'+esc(confidence)+'</span></div>';
+    h+='<div class="instant-level stop"><b>STOP LOSS</b><span>'+fmt(p.sl)+'</span></div>';
     h+='</div>';
-    h+='<div class="instant-stopline"><span>STOP LOSS</span><strong>'+fmt(p.sl)+'</strong></div>';
-    if(sg.error)h+='<div class="muted instant-note">'+esc(sg.error)+'</div>';
-    else if(!p.entry&&!p.sl&&!p.tp1&&!p.tp2&&!p.tp3)h+='<div class="instant-note">មិនទាន់មាន Entry / SL / TP ដែលបានបញ្ជាក់។</div>';
+    if(sg.error){h+='<div class="muted instant-note">'+esc(sg.error)+'</div>';}
+    else if(!p.entry&&!p.sl&&!p.tp1&&!p.tp2&&!p.tp3){h+='<div class="instant-note">មិនទាន់មាន Entry / SL / TP ដែលបានបញ្ជាក់។</div>';}
+
+    // Details are rendered only when the engine supplies real values; never fabricate analysis.
+    const market=sg.market||sg.market_details||{};
+    const first=(obj,keys)=>{for(const k of keys){const v=obj&&obj[k];if(v!==undefined&&v!==null&&v!=='')return v;}return null;};
+    const showVal=v=>Array.isArray(v)?v.join(' · '):(typeof v==='object'?JSON.stringify(v):String(v));
+    const details=[];
+    const trend=first(market,['trend','market_trend','bias','regime'])||first(sg,['trend','bias']);
+    const structure=first(market,['structure','market_structure','m5_event','structure_event'])||first(sg,['structure','market_structure']);
+    const timeframe=first(market,['timeframe','timeframes','tf','confirmation_tf'])||S.tf;
+    const rr=first(p,['rr','risk_reward','riskReward'])||first(market,['risk_reward','rr']);
+    if(trend)details.push(['MARKET TREND',showVal(trend)]);
+    if(structure)details.push(['MARKET STRUCTURE',showVal(structure)]);
+    if(timeframe)details.push(['TIMEFRAME',showVal(timeframe)]);
+    if(rr)details.push(['RISK / REWARD',showVal(rr)]);
+    if(details.length){
+      h+='<section class="instant-detail-section"><div class="instant-section-title">MARKET DETAILS</div><div class="instant-detail-grid">';
+      details.forEach(([a,b])=>h+='<div class="instant-detail"><b>'+esc(a)+'</b><span>'+esc(b)+'</span></div>');
+      h+='</div></section>';
+    }
+    const sr=first(sg,['support_resistance','supportResistance','sr_levels','zones'])||first(market,['support_resistance','sr_levels','zones']);
+    if(sr){
+      let rows=[];
+      if(Array.isArray(sr)) rows=sr.slice(0,6).map(x=>typeof x==='object'?[first(x,['label','type','side','name'])||'LEVEL',first(x,['price','level','value','zone'])]:['LEVEL',x]);
+      else if(typeof sr==='object') rows=Object.entries(sr).slice(0,6).map(([k,v])=>[k,showVal(v)]);
+      else rows=[['LEVELS',sr]];
+      h+='<section class="instant-detail-section"><div class="instant-section-title">SUPPORT &amp; RESISTANCE</div><div class="instant-info-list">';
+      rows.forEach(([a,b])=>h+='<div><b>'+esc(a)+'</b><span>'+esc(b==null?'-':showVal(b))+'</span></div>');
+      h+='</div></section>';
+    }
+    const liquidity=first(sg,['liquidity','liquidity_analysis','liquidity_map'])||first(market,['liquidity','liquidity_analysis']);
+    const ob=first(sg,['order_block','orderblock','order_blocks','ob_analysis'])||first(market,['order_block','orderblock','order_blocks']);
+    if(liquidity||ob){
+      h+='<section class="instant-detail-section"><div class="instant-section-title">LIQUIDITY / ORDER BLOCK</div><div class="instant-info-list">';
+      if(liquidity)h+='<div><b>LIQUIDITY</b><span>'+esc(showVal(liquidity))+'</span></div>';
+      if(ob)h+='<div><b>ORDER BLOCK</b><span>'+esc(showVal(ob))+'</span></div>';
+      h+='</div></section>';
+    }
+    const lily=first(sg,['lily_analysis','analysis_text','explanation','reasoning','summary','analysis'])||first(market,['analysis','summary']);
+    if(lily){
+      h+='<section class="instant-detail-section"><div class="instant-section-title">LILY’S ANALYSIS</div><div class="instant-analysis">'+esc(showVal(lily))+'</div></section>';
+    }
+    const status=first(sg,['status','signal_status','state'])||direction;
+    const source=first(sg,['source','data_source','provider']);
+    const freshness=first(sg,['freshness','data_integrity','data_status']);
+    h+='<div class="instant-footer"><span>SIGNAL STATUS · '+esc(showVal(status))+'</span>';
+    if(source||freshness)h+='<span>'+esc([source,freshness].filter(Boolean).map(showVal).join(' · '))+'</span>';
+    h+='</div>';
     $('#sigbody').innerHTML=h;return;
   }
   const price=sg.price!=null?sg.price:(m&&m.symbol===S.symbol?m.price:null);
