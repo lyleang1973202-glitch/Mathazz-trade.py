@@ -24180,8 +24180,755 @@ def _v29_tv_render_locked(symbol, timeframe, candles, source="Deriv", live_price
 
 
 
-BUILD_VERSION = "V29.4 PRO CHART + WEEKEND BTC · V29.3 PHOTO+CAPTION DASHBOARD · V29.2 IMAGE CHART ATTACHED · V29.1 ALERT RECOVERY · DERIV PRIMARY DATA · IMAGE ANALYSIS PRO · LILY TRADINGVIEW-STYLE CHART"
-BUILD_LOG = [("V29.4", "Pro TradingView chart (volume + RSI panels, EMA20/50/200, VWAP, sessions, HH/HL/LH/LL, BOS/CHoCH, EQH/EQL, Premium/Discount, mitigated zones, position tool with %/RR, LIVE/CLOSED chip). Weekend Mode: Instant + Analyze Alert auto-add BTCUSD while Forex/Gold is closed (Sat/Sun), skip CLOSED symbols, weekend notice once per chat, BTC first in symbol menus")] + [("V29.3", "Image Analyze: dashboard is one photo message (TradingView-style chart + short caption + buttons); full text in Details; text dashboard kept as fallback")] + [("V29.2", "Image Analyze: Deriv TradingView-style chart is sent as a reply attached to the dashboard card with Entry/SL/TP caption; visible error note if it fails")] + [("V29.1", "Alert recovery: ICT PRO outer worker marked + never exits; watchdog restarts dead Analyze/ICT/ICT PRO/Instant workers and prints Deriv health; DERIV_CANDLES_BG_SHARE configurable (0.8)")] + [("V29", "Deriv is now the PRIMARY candle + price source (ticks_history candles over a persistent socket, incremental refresh, paced under "
+# =============================================================================
+# V29.5 · LILY LIVE MARKET ADVISOR — GOLD + BTC, WEEKEND-AWARE, SMARTER BRIEF
+#
+#  Before: Lily's MARKET BRIEF was hard-wired to XAUUSD. A BTC question received the GOLD numbers, and on the
+#  weekend (gold closed) she still talked about a "live" gold market.
+#  Now:
+#   * Symbol routing per message: Gold / មាស / XAU  ->  XAUUSD,  BTC / Bitcoin / ប៊ីតខញ  ->  BTCUSD.
+#     Follow-ups ("ចូលឥឡូវបានទេ?") keep the last symbol for 30 min. No symbol named: Gold on weekdays,
+#     BTC when Forex/Gold is closed. Another instrument (EURUSD…) -> an honest "no live feed" brief, never gold numbers.
+#   * Per-symbol live snapshot (Deriv tick + Deriv candles, 45 s cache) + Binance cross-check for BTC.
+#   * Brief upgrades for every symbol: market OPEN/CLOSED status, per-timeframe table (EMA stack, RSI, ATR, efficiency),
+#     volatility + regime, PDH/PDL/Asia/PWH/PWL and round-number magnets with distance in ATR, a Python
+#     CONFLUENCE TALLY (lean BUY/SELL/WAIT + strength), data-quality line, and a compact second-market read when the
+#     user compares ("មាស ឬ BTC?") or asks about gold while it is closed.
+#   * Lily's AI only explains these numbers; the override block forbids quoting another symbol's levels.
+#  Env: LILY_LIVE_SYMBOLS=XAUUSD,BTCUSD (default)
+# =============================================================================
+LILY_LIVE_SYMBOLS = tuple(x.strip().upper() for x in (os.environ.get("LILY_LIVE_SYMBOLS") or "XAUUSD,BTCUSD").split(",")
+                          if x.strip().upper() in SYMBOLS_MAP) or ("XAUUSD",)
+LILY_SYMBOL_STICKY_S = 1800
+_V295_WORDS = {
+    "XAUUSD": ("មាស", "gold", "xau", "xauusd"),
+    "BTCUSD": ("ប៊ីតខញ", "ប៊ិតខញ", "ប៊ីតខយ", "ប៊ីតខូអ៊ីន", "បិតខញ", "bitcoin", "btc", "btcusd", "bit coin"),
+}
+_V295_LAST = {}                         # chat_id -> (symbol, epoch)
+_V295_SNAP = {}                         # symbol -> (epoch, snapshot)
+_V295_LOCK = threading.RLock()
+
+
+def _v295_has(low, word):
+    w = word.lower()
+    if w.isascii():
+        return re.search(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])", low) is not None
+    return w in low
+
+
+def _v295_mentions(question):
+    """Symbols (in LILY_LIVE_SYMBOLS) named in the message, in order of first appearance."""
+    low = str(question or "").lower()
+    hits = []
+    for sym, words in _V295_WORDS.items():
+        if sym not in LILY_LIVE_SYMBOLS:
+            continue
+        pos = []
+        for w in words:
+            m = re.search(r"(?<![a-z0-9])" + re.escape(w.lower()) + r"(?![a-z0-9])", low) if w.isascii() else None
+            if m:
+                pos.append(m.start())
+            elif not w.isascii() and w in low:
+                pos.append(low.find(w))
+        if pos:
+            hits.append((min(pos), sym))
+    hits.sort()
+    return [s for _p, s in hits]
+
+
+def _v295_pick_symbol(chat_id, question):
+    """-> (symbol, other_symbols). symbol may be '__OTHER__:EURUSD' when the user asks about an unsupported market."""
+    ms = _v295_mentions(question)
+    now = time.time()
+    if ms:
+        _V295_LAST[chat_id] = (ms[0], now)
+        return ms[0], ms[1:]
+    try:
+        foreign = [s for s in (_lyli_mentioned_symbols(question) or []) if s not in LILY_LIVE_SYMBOLS]
+    except Exception:
+        foreign = []
+    if foreign:
+        return "__OTHER__:" + foreign[0], []
+    last = _V295_LAST.get(chat_id)
+    if last and now - last[1] < LILY_SYMBOL_STICKY_S and last[0] in LILY_LIVE_SYMBOLS:
+        return last[0], []
+    try:
+        if _v294_weekend() and _v294_closed(LILY_SYMBOL) and "BTCUSD" in LILY_LIVE_SYMBOLS:
+            return "BTCUSD", []
+    except Exception:
+        pass
+    return LILY_SYMBOL, []
+
+
+def _v295_snapshot(symbol, force=False):
+    """Per-symbol equivalent of _lily_market_snapshot. Gold keeps the existing (battle-tested) path."""
+    if symbol == LILY_SYMBOL:
+        return _lily_market_snapshot(force=force)
+    now = time.time()
+    with _V295_LOCK:
+        hit = _V295_SNAP.get(symbol)
+        if hit and not force and now - hit[0] < 45:
+            return hit[1], ""
+    err = "no data"
+    try:
+        with _twelve_primary_scope(False), _feature_data_access(allow_twelve=False, anchor=False):
+            tick = _deriv_quote(symbol)
+            analysis = build_ict_analysis(symbol, force=bool(force))
+        ok = isinstance(analysis, dict) and not analysis.get("error") and analysis.get("status") != "DATA INSUFFICIENT"
+        price, src, age = None, "", 0.0
+        if tick:
+            price, src = float(tick["price"]), "Deriv spot + Deriv candles"
+            age = max(0.0, now - float(tick.get("t") or now))
+        elif ok:
+            price, src = _safe_num(analysis.get("price")), "candles (spot tick quiet)"
+        if ok and price and price > 0:
+            snap = {"symbol": symbol, "price": float(price), "source": src, "as_of": now - age, "age_s": age,
+                    "analysis": analysis, "plan": analysis.get("plan"), "delayed": False}
+            if symbol in RT_BINANCE:                                  # independent cross-check for crypto
+                try:
+                    bp = _rt_binance(symbol)
+                    if bp:
+                        snap["xcheck"] = {"src": "Binance", "price": float(bp),
+                                          "diff_pct": (float(price) - float(bp)) / float(bp) * 100.0}
+                except Exception:
+                    pass
+            with _V295_LOCK:
+                _V295_SNAP[symbol] = (time.time(), snap)
+            return snap, ""
+        err = "analysis unavailable" if not ok else "no price"
+    except Exception as exc:
+        err = type(exc).__name__
+        _v273_log_once(("v295-snap", symbol), f"V29.5 Lily {symbol} snapshot: {type(exc).__name__} {str(exc)[:100]}", 300)
+    try:                                                              # last resort: price only
+        px, src = get_live_price(symbol)
+        if px:
+            return {"symbol": symbol, "price": float(px), "source": f"{src} (price only)", "as_of": now, "age_s": 0.0,
+                    "analysis": {}, "plan": None, "delayed": True}, ""
+    except Exception:
+        pass
+    return None, err
+
+
+def _v295_tf_stats(symbol):
+    """[(tf, text, vote)] from the candles themselves (independent of the ICT engine)."""
+    rows, votes = [], 0.0
+    dec = SYMBOLS_MAP[symbol]["decimals"]
+    weights = {"H4": 1.0, "H1": 1.0, "M15": 1.0, "M5": 0.5}
+    for tf in ("H4", "H1", "M15", "M5"):
+        try:
+            with _feature_data_access(allow_twelve=False, anchor=False):
+                _p, _s, cs, _n = fetch_data(symbol, tf, False, False)
+        except Exception:
+            continue
+        if not cs or len(cs) < 40:
+            continue
+        closes = [float(c.close) for c in cs]
+        hi = [float(c.high) for c in cs]
+        lo = [float(c.low) for c in cs]
+        px = closes[-1]
+        e20 = _v29_ema(closes, 20)[-1]
+        e50 = _v29_ema(closes, 50)[-1] if len(closes) >= 55 else None
+        rsi = _v294_rsi(closes, 14)[-1]
+        atr = _v294_atr(hi, lo, closes, 14)
+        atr_long = _v294_atr(hi[-101:], lo[-101:], closes[-101:], 100) if len(closes) > 40 else atr
+        path = sum(abs(closes[i] - closes[i - 1]) for i in range(len(closes) - 30, len(closes)))
+        er = abs(closes[-1] - closes[-31]) / path if path > 0 else 0.0
+        if e50 is not None and px > e20 > e50:
+            stack, v = "bull stack", 1.0
+        elif e50 is not None and px < e20 < e50:
+            stack, v = "bear stack", -1.0
+        else:
+            stack, v = "mixed", 0.0
+        v *= weights[tf]
+        if rsi is not None:
+            if rsi >= 70:
+                rz = "overbought"
+            elif rsi <= 30:
+                rz = "oversold"
+            else:
+                rz = "neutral" if 45 <= rsi <= 55 else ("bull side" if rsi > 55 else "bear side")
+        else:
+            rz = "n/a"
+        regime = "trending" if er >= 0.35 else ("ranging" if er <= 0.18 else "transition")
+        volx = atr / atr_long if atr_long else 1.0
+        rows.append((tf, f"{tf}: {stack} · RSI {rsi:.0f} ({rz}) · ATR {atr:,.{dec}f} (vol x{volx:.1f}) · {regime} (ER {er:.2f})", v))
+        votes += v
+    return rows, votes
+
+
+def _v295_level_lines(symbol, price, atr15, dec):
+    f = lambda v: f"{float(v):,.{dec}f}"
+    items = []
+    try:
+        for name, val in (day_levels(symbol) or {}).items():
+            items.append((name, float(val)))
+    except Exception:
+        pass
+    step = _KL_ROUND_STEP.get(symbol)
+    if step:
+        base = math.floor(price / step) * step
+        items += [("Round", base), ("Round", base + step)]
+    above = sorted([(abs(v - price), n, v) for n, v in items if v > price])[:3]
+    below = sorted([(abs(v - price), n, v) for n, v in items if v <= price])[:3]
+    out = []
+    for label, rows in (("Levels above", above), ("Levels below", below)):
+        if rows:
+            out.append(label + ": " + "; ".join(
+                f"{n} {f(v)} ({d:,.{dec}f} = {d / atr15:.1f}xATR15)" if atr15 else f"{n} {f(v)}" for d, n, v in rows))
+    return out
+
+
+def _v295_scenarios(symbol, analysis, price, atr, below, above):
+    dec = SYMBOLS_MAP[symbol]["decimals"]
+    f = lambda v: f"{float(v):,.{dec}f}"
+    out = []
+    if not atr or atr <= 0:
+        return out
+    if below:
+        tf, model, lo, hi, dist = below[0]
+        entry = (lo + hi) / 2.0
+        sl = lo - 0.35 * atr
+        risk = entry - sl
+        tp1, tp2 = entry + 1.5 * risk, entry + 2.5 * risk
+        if above and entry + risk < above[0][2] < tp2:
+            tp1 = above[0][2]
+        out.append(f"BUY scenario (conditional): wait for demand {model}@{tf} {f(lo)}-{f(hi)} ({dist:,.{dec}f} away = {dist / atr:.1f}xATR15). "
+                   f"Entry {f(entry)} | SL {f(sl)} | TP1 {f(tp1)} | TP2 {f(tp2)} | RR1 {(tp1 - entry) / risk:.1f}. "
+                   f"Trigger: M5/M15 bullish MSS/BOS or sweep+reclaim INSIDE the zone; no trigger = no trade.")
+    if above:
+        tf, model, lo, hi, dist = above[0]
+        entry = (lo + hi) / 2.0
+        sl = hi + 0.35 * atr
+        risk = sl - entry
+        tp1, tp2 = entry - 1.5 * risk, entry - 2.5 * risk
+        if below and tp2 < below[0][3] < entry - risk:
+            tp1 = below[0][3]
+        out.append(f"SELL scenario (conditional): wait for supply {model}@{tf} {f(lo)}-{f(hi)} ({dist:,.{dec}f} away = {dist / atr:.1f}xATR15). "
+                   f"Entry {f(entry)} | SL {f(sl)} | TP1 {f(tp1)} | TP2 {f(tp2)} | RR1 {(entry - tp1) / risk:.1f}. "
+                   f"Trigger: M5/M15 bearish MSS/BOS or sweep+reject INSIDE the zone; no trigger = no trade.")
+    return out
+
+
+def _v295_tally(analysis, tf_votes):
+    """Python confluence tally -> (net, text). ICT bias counts double; PD zone is a small tie-breaker."""
+    net = float(tf_votes)
+    parts = [f"candle structure {tf_votes:+.1f}"]
+    a = analysis or {}
+    b = str(a.get("bias") or "").upper()
+    if "BULL" in b:
+        net += 2.0; parts.append("ICT bias +2")
+    elif "BEAR" in b:
+        net -= 2.0; parts.append("ICT bias -2")
+    fr = (a.get("frames") or {}).get("H1") or {}
+    pdz = str((fr.get("pd") or {}).get("zone") or "").upper()
+    if "DISCOUNT" in pdz:
+        net += 0.5; parts.append("H1 discount +0.5")
+    elif "PREMIUM" in pdz:
+        net -= 0.5; parts.append("H1 premium -0.5")
+    mag = abs(net)
+    strength = "strong" if mag >= 4 else ("moderate" if mag >= 2.5 else "weak")
+    lean = "BUY" if net >= 1.5 else ("SELL" if net <= -1.5 else "WAIT / MIXED")
+    return net, f"CONFLUENCE TALLY (Python): net {net:+.1f} → lean {lean} ({strength}) · " + ", ".join(parts)
+
+
+def _v295_compact(symbol):
+    snap, err = _v295_snapshot(symbol)
+    dec = SYMBOLS_MAP[symbol]["decimals"]
+    if not snap:
+        return f"{symbol}: no live data right now ({err})"
+    a = snap.get("analysis") or {}
+    try:
+        se = session_info(symbol)
+        sess = f"{se.get('name')} / liquidity {se.get('quality')}"
+    except Exception:
+        sess = "n/a"
+    return (f"{symbol}: price {snap['price']:,.{dec}f} · bias {a.get('bias')} · direction {a.get('direction')} · score {a.get('score')}/100 "
+            f"· status {a.get('status')} · {sess}")
+
+
+def _v295_extras(chat_id, symbol, snap, others):
+    dec = SYMBOLS_MAP[symbol]["decimals"]
+    f = lambda v: f"{float(v):,.{dec}f}"
+    a = snap.get("analysis") or {}
+    price = float(snap["price"])
+    lines = []
+    closed = _v294_closed(symbol)
+    crypto = symbol in RT_BINANCE
+    if closed:
+        lines.append(f"MARKET STATUS: {symbol} is CLOSED (weekend/holiday). The price shown is the last close, NOT a tradable live price. "
+                     "Say this in the first line, do not give live Entry/SL/TP for it, and only describe the plan for the next open "
+                     "(levels to watch, gap risk).")
+    elif crypto:
+        lines.append(f"MARKET STATUS: {symbol} trades 24/7. "
+                     + ("WEEKEND: thinner liquidity, wider spreads, more fake-outs and stop-hunts; avoid chasing, prefer smaller size "
+                        "and wait for the retest. " if _v294_weekend() else "")
+                     + "Typical moves are many times larger than gold, so use the ATR numbers below for SL/TP, never gold-sized stops.")
+    else:
+        lines.append(f"MARKET STATUS: {symbol} is open.")
+    rows, votes = [], 0.0
+    try:
+        rows, votes = _v295_tf_stats(symbol)
+    except Exception as exc:
+        print("V29.5 tf stats:", type(exc).__name__, exc)
+    if rows:
+        lines.append("PER-TIMEFRAME (from candles): " + " || ".join(t for _tf, t, _v in rows))
+    fr15 = (a.get("frames") or {}).get("M15") or (a.get("frames") or {}).get("M5") or {}
+    atr15 = float(fr15.get("atr") or 0)
+    try:
+        lines += _v295_level_lines(symbol, price, atr15, dec)
+    except Exception as exc:
+        print("V29.5 levels:", type(exc).__name__, exc)
+    try:
+        if rows or a:
+            lines.append(_v295_tally(a, votes)[1])
+    except Exception as exc:
+        print("V29.5 tally:", type(exc).__name__, exc)
+    xc = snap.get("xcheck")
+    dq = [f"source={snap.get('source')}", f"age={int(snap.get('age_s') or 0)}s"]
+    if xc:
+        warn = " ⚠ MISMATCH >0.5%: say the price is uncertain" if abs(xc["diff_pct"]) > 0.5 else " OK"
+        dq.append(f"{xc['src']} cross-check {f(xc['price'])} (diff {xc['diff_pct']:+.2f}%){warn}")
+    if snap.get("delayed"):
+        dq.append("DELAYED/price-only: lower confidence and say so")
+    lines.append("DATA QUALITY: " + " · ".join(dq))
+    if closed and "BTCUSD" in LILY_LIVE_SYMBOLS and symbol != "BTCUSD":
+        lines.append("LIVE ALTERNATIVE (market is open now): " + _v295_compact("BTCUSD")
+                     + " → offer a BTC read after the closed-market notice.")
+    for o in others[:1]:
+        lines.append("SECOND MARKET (user compares): " + _v295_compact(o)
+                     + " → compare both, pick the cleaner setup, and say why.")
+    return lines
+
+
+def _v295_brief(chat_id, symbol, others):
+    snap, err = _v295_snapshot(symbol)
+    dec = SYMBOLS_MAP[symbol]["decimals"]
+    f = lambda v: "—" if v is None else f"{float(v):,.{dec}f}"
+    head = f"\n\n=== LILY MARKET BRIEF · {symbol} (Python-computed; the ONLY source of numbers) ===\n"
+    override = (f"SYMBOL OVERRIDE: this answer is about {symbol}. Every earlier rule that says XAUUSD / gold now means {symbol}. "
+                f"NEVER quote another instrument's price, zone or level in a {symbol} answer.\n") if symbol != LILY_SYMBOL else ""
+    if not snap:
+        return head + override + (f"NO LIVE DATA for {symbol} right now ({err}). Say this plainly in one line, then give general principles "
+                                  "only; do NOT invent any price or level and do NOT ask the user to type a price.")
+    a = snap.get("analysis") or {}
+    p = snap.get("plan") or {}
+    price = float(snap["price"])
+    lines = [f"Live {symbol} = {f(price)} · source = {snap.get('source')} · age {int(snap.get('age_s') or 0)}s · "
+             f"{datetime.now(_LILY_TZ).strftime('%a %H:%M')} Cambodia time"]
+    try:
+        se = session_info(symbol)
+        lines.append(f"Session: {se.get('name')} · liquidity {se.get('quality')} · kill-zone={se.get('kill')} · {se.get('note')}")
+    except Exception:
+        pass
+    below = above = []
+    atr = 0.0
+    if a:
+        frames = a.get("frames") or {}
+        lines.append(f"ICT: bias={a.get('bias')} direction={a.get('direction')} score={a.get('score')}/100 status={a.get('status')} "
+                     f"alignment={a.get('alignment')}")
+        rows = []
+        for tf in ("H4", "H2", "H1", "M30", "M15", "M5", "M1"):
+            fr = frames.get(tf)
+            if fr:
+                rows.append(f"{tf}: {fr.get('bias')}/{fr.get('event')}/{(fr.get('pd') or {}).get('zone')}")
+        lines.append("Structure/event/PD: " + " | ".join(rows))
+        fr15 = frames.get("M15") or frames.get("M5") or {}
+        atr = float(fr15.get("atr") or 0)
+        lines.append(f"ATR15={f(atr)} (typical M15 move)")
+        below, above = _lily_adv_zones(a, price)
+        if below:
+            lines.append("Demand below: " + "; ".join(f"{m}@{t} {f(lo)}-{f(hi)} ({d:,.{dec}f} away)" for t, m, lo, hi, d in below))
+        if above:
+            lines.append("Supply above: " + "; ".join(f"{m}@{t} {f(lo)}-{f(hi)} ({d:,.{dec}f} away)" for t, m, lo, hi, d in above))
+        if p:
+            rr = (p.get("rr") or [None])[0]
+            lines.append(f"ENGINE PLAN ({'CONFIRMED' if _lily_setup_confirmed(snap) else 'NOT confirmed yet'}): {a.get('direction')} "
+                         f"entry {f(p.get('entry'))} SL {f(p.get('sl'))} TP1 {f(p.get('tp1'))} TP2 {f(p.get('tp2'))} RR1 {rr} "
+                         f"zone {p.get('zone')}@{p.get('zone_tf')}")
+        else:
+            lines.append("ENGINE PLAN: none (no qualified zone/setup)")
+        lines += _v295_scenarios(symbol, a, price, atr, below, above)
+    else:
+        lines.append("Candle analysis unavailable this moment; only the live price is verified.")
+    try:
+        lines += _v295_extras(chat_id, symbol, snap, others)
+    except Exception as exc:
+        traceback.print_exc()
+        print("V29.5 brief extras:", type(exc).__name__, exc)
+    try:
+        events, _e = news_for_symbol(symbol, hours_ahead=12, hours_back=1)
+        if events:
+            danger, _ev = news_risk_state(events)
+            lines.append("News next 12h: " + "; ".join(f"{e.get('title')} ({e.get('cur')}, {e.get('impact')})" for e in events[:4])
+                         + (" · ⚠ NEWS WINDOW NOW" if danger else ""))
+        else:
+            lines.append("News next 12h: no High/Medium release found.")
+    except Exception:
+        pass
+    try:
+        lines.append(re.sub(r"<[^>]+>", "", _lily_goal_status_text(chat_id)).replace("\n", " ")[:220])
+    except Exception:
+        pass
+    return head + override + "\n".join(lines)
+
+
+_V295_PREV_BRIEF = _lily_advisor_brief
+
+
+def _lily_advisor_brief(chat_id):
+    q = getattr(_LILY_ADV_CTX, "question", "") or ""
+    symbol, others = _v295_pick_symbol(chat_id, q)
+    if symbol.startswith("__OTHER__:"):
+        name = symbol.split(":", 1)[1]
+        return ("\n\n=== LILY MARKET BRIEF · NOT AVAILABLE ===\n"
+                f"The user asks about {name}. Lily has NO live feed for {name} in chat (live reads cover: {', '.join(LILY_LIVE_SYMBOLS)}). "
+                f"Say this in one line, do NOT quote any gold/BTC number as if it were {name}, give only general principles, and tell the user "
+                f"to open the ⚡ Instant or 🧭 Analyze button for {name}. Do not ask for a price.")
+    try:
+        if symbol == LILY_SYMBOL:                       # gold: the full V27.4 brief (micro + intelligence) + the V29.5 extras
+            base = _V295_PREV_BRIEF(chat_id)
+            try:
+                snap, _err = _v295_snapshot(symbol)
+                if snap:
+                    base += "\n" + "\n".join(_v295_extras(chat_id, symbol, snap, others))
+            except Exception as exc:
+                print("V29.5 gold extras:", type(exc).__name__, exc)
+            return base
+        return _v295_brief(chat_id, symbol, others)
+    except Exception as exc:
+        traceback.print_exc()
+        print("V29.5 Lily brief error:", type(exc).__name__, exc)
+        if symbol == LILY_SYMBOL:
+            return _V295_PREV_BRIEF(chat_id)
+        return (f"\n\n=== LILY MARKET BRIEF · {symbol} ===\nBRIEF ERROR; say plainly that the live {symbol} read failed this time "
+                "and do not guess numbers.")
+
+
+
+# =============================================================================
+# V29.6 · LILY PROFESSIONAL MARKET EXPLANATION
+#
+#  FIX (regression in V29.5): a BTC question containing "now / ឥឡូវ / signal" was caught by the legacy manual-price flow
+#  (_chat_wants_live) and Lily answered "BTCUSD តម្លៃឥឡូវប៉ុន្មាន?" instead of using the live BTC brief.
+#  Symbols that have a live feed (LILY_LIVE_SYMBOLS) no longer enter that flow.
+#
+#  NEW — when the user asks Lily to explain / analyse / give a view of the market, she writes a desk note:
+#     🧭 Market View (verdict + Python probability) · 📖 The Story · 🗺 Key Levels table · 🔀 Scenarios A/B
+#     ⏱ Context · 🛡 Risk · 🎓 Pro note · 🔄 What changes my view
+#  The story is grounded by NARRATIVE FACTS computed in Python (HTF vs LTF control, range position, swing sequence,
+#  last BOS/CHoCH, nearest BSL/SSL + EQH/EQL, volatility phase, momentum, volume participation, invalidation level,
+#  scenario probabilities from the confluence tally).
+#  NUMBER GUARD: after the AI answers, any price-like number that is not in the Python brief / the user's text is
+#  listed in a one-line footnote, so an invented level never goes unnoticed.  LILY_NUMBER_GUARD=0 turns it off.
+# =============================================================================
+LILY_NUMBER_GUARD = _v294_flag("LILY_NUMBER_GUARD", True)
+LILY_PRO_EXPLAIN = _v294_flag("LILY_PRO_EXPLAIN", True)
+_V296_CTX = threading.local()
+
+_V296_PREV_WANTS_LIVE = _chat_wants_live
+
+
+def _chat_wants_live(question, syms, has_math):
+    r = _V296_PREV_WANTS_LIVE(question, syms, has_math)
+    try:
+        if r and syms and syms[0] in LILY_LIVE_SYMBOLS and syms[0] != LILY_SYMBOL:
+            return False                      # the live advisor brief covers it; never ask the user to type the price
+    except Exception:
+        pass
+    return r
+
+
+# ---------------------------------------------------------------------------------------------------------
+# When is a professional explanation wanted?
+# ---------------------------------------------------------------------------------------------------------
+_V296_PRO_WORDS = ("ពន្យល់", "explain", "វិភាគ", "analysis", "analyse", "analyze", "outlook", "ទស្សន", "view", "ទីផ្សារ",
+                   "market", "ហេតុអ្វី", "why", "ស្ថានភាព", "ម៉េចដែរ", "ម៉េចហើយ", "story", "សង្ខេប", "summary", "report",
+                   "ទិសដៅ", "bias", "trend", "ន័យ", "អត្ថន័យ", "what is happening", "កើតអ្វី", "កំពុងធ្វើអី", "read the market")
+_V296_SHORT_WORDS = ("ខ្លី", "short", "quick", "one line", "មួយបន្ទាត់", "briefly")
+
+
+def _v296_wants_pro(question):
+    if not LILY_PRO_EXPLAIN:
+        return False
+    low = str(question or "").lower()
+    if not low.strip() or any(_v295_has(low, w) for w in _V296_SHORT_WORDS):
+        return False
+    return any(_v295_has(low, w) for w in _V296_PRO_WORDS)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# NARRATIVE FACTS (Python)
+# ---------------------------------------------------------------------------------------------------------
+def _v296_series(symbol, tf, keep=160):
+    import numpy as np
+    with _feature_data_access(allow_twelve=False, anchor=False):
+        _p, _s, cs, _n = fetch_data(symbol, tf, False, False)
+    cs = list(cs or [])[-keep:]
+    if len(cs) < 40:
+        return None
+    h = np.array([float(c.high) for c in cs]); l = np.array([float(c.low) for c in cs])
+    cl = np.array([float(c.close) for c in cs]); o = np.array([float(c.open) for c in cs])
+    vol = np.array([float(getattr(c, "volume", 0) or 0) for c in cs])
+    labels, events, trend = _v294_structure(h, l, cl, 3)
+    return {"cs": cs, "h": h, "l": l, "cl": cl, "o": o, "vol": vol, "labels": labels, "events": events, "trend": trend,
+            "atr": _v294_atr(h, l, cl, 14), "n": len(cs)}
+
+
+def _v296_narrative(symbol, snap):
+    dec = SYMBOLS_MAP[symbol]["decimals"]
+    f = lambda v: f"{float(v):,.{dec}f}"
+    price = float(snap["price"])
+    a = snap.get("analysis") or {}
+    fr = a.get("frames") or {}
+    out = []
+
+    def bias(tf):
+        return str((fr.get(tf) or {}).get("bias") or "").upper()
+
+    sg = lambda x: 1 if "BULL" in x else (-1 if "BEAR" in x else 0)
+    hs, ls = sg(bias("H4")) + sg(bias("H1")), sg(bias("M15")) + sg(bias("M5"))
+    if hs > 0 and ls > 0:
+        rel = "HTF (H4/H1) and LTF (M15/M5) are both bullish = trend-aligned, buyers control both horizons"
+    elif hs < 0 and ls < 0:
+        rel = "HTF and LTF are both bearish = trend-aligned, sellers control both horizons"
+    elif hs > 0 > ls:
+        rel = "HTF bullish but LTF bearish = pullback INSIDE an uptrend (dip-buy area; wait for LTF to reclaim before buying)"
+    elif hs < 0 < ls:
+        rel = "HTF bearish but LTF bullish = relief rally INSIDE a downtrend (sell-the-rally area; wait for LTF rejection)"
+    else:
+        rel = "HTF/LTF are mixed or neutral = no clear control, patience is the edge"
+    out.append("Control: " + rel)
+
+    h1 = m15 = None
+    try:
+        h1 = _v296_series(symbol, "H1")
+        m15 = _v296_series(symbol, "M15")
+    except Exception as exc:
+        print("V29.6 series:", type(exc).__name__, exc)
+
+    if h1:
+        w = min(80, h1["n"])
+        hi, lo = float(h1["h"][-w:].max()), float(h1["l"][-w:].min())
+        if hi > lo:
+            pos = (price - lo) / (hi - lo) * 100.0
+            if pos < 0:
+                where = "price is BELOW the range low = range break to the downside (no discount/premium reading, structure has shifted)"
+            elif pos > 100:
+                where = "price is ABOVE the range high = range break to the upside (no discount/premium reading, structure has shifted)"
+            else:
+                zone = "PREMIUM (expensive)" if pos > 55 else ("DISCOUNT (cheap)" if pos < 45 else "EQUILIBRIUM")
+                where = f"price sits at {pos:.0f}% of it = {zone}"
+            out.append(f"Range: H1 {w}-candle range {f(lo)} – {f(hi)}; {where}; EQ {f((hi + lo) / 2)}")
+    for tf, s in (("H1", h1), ("M15", m15)):
+        if not s:
+            continue
+        tags = [t for _i, _p2, _t, t in s["labels"] if t][-4:]
+        seq = " → ".join(tags) if tags else "n/a"
+        last = ""
+        if s["events"]:
+            kind, lvl, _i0, i1, dr = s["events"][-1]
+            last = f"; last break = {kind} {'UP' if dr == 'UP' else 'DOWN'} through {f(lvl)} ({s['n'] - 1 - i1} candles ago)"
+        tr = {1: "bullish", -1: "bearish", 0: "undefined"}[s["trend"]]
+        out.append(f"{tf} structure: swing sequence {seq}; trend state {tr}{last}")
+    atr15 = (m15 or {}).get("atr") or float((fr.get("M15") or {}).get("atr") or 0)
+    # liquidity map from H1 swings
+    if h1 and atr15:
+        highs = sorted([p for _i, p, t, _g in h1["labels"] if t == "H" and p > price])
+        lows = sorted([p for _i, p, t, _g in h1["labels"] if t == "L" and p < price], reverse=True)
+        parts = []
+        if highs:
+            parts.append(f"nearest BSL (buy-side liquidity, H1 swing high) {f(highs[0])} = {(highs[0] - price) / atr15:.1f}xATR15 above")
+        if lows:
+            parts.append(f"nearest SSL (sell-side liquidity, H1 swing low) {f(lows[0])} = {(price - lows[0]) / atr15:.1f}xATR15 below")
+        tol = max(atr15 * 0.15, 1e-9)
+        for side, pts in (("EQH", [p for _i, p, t, _g in h1["labels"] if t == "H"][-6:]),
+                          ("EQL", [p for _i, p, t, _g in h1["labels"] if t == "L"][-6:])):
+            for i in range(len(pts) - 1, 0, -1):
+                if abs(pts[i] - pts[i - 1]) <= tol:
+                    parts.append(f"{side} cluster near {f((pts[i] + pts[i - 1]) / 2)} (resting liquidity, magnet for a sweep)")
+                    break
+        if parts:
+            out.append("Liquidity: " + "; ".join(parts))
+    if m15:
+        n = m15["n"]
+        a100 = _v294_atr(m15["h"][-101:], m15["l"][-101:], m15["cl"][-101:], 100)
+        ratio = m15["atr"] / a100 if a100 else 1.0
+        cl = m15["cl"]
+        path = float(sum(abs(cl[i] - cl[i - 1]) for i in range(max(1, n - 30), n)))
+        er = abs(float(cl[-1] - cl[max(0, n - 31)])) / path if path > 0 else 0.0
+        if ratio < 0.8 and er < 0.25:
+            phase = "COMPRESSION (volatility squeezed, coiling → expansion likely soon, direction not yet known)"
+        elif ratio > 1.3 and er > 0.4:
+            phase = "EXPANSION / impulse (fast directional move, avoid chasing, wait for the pullback)"
+        elif er >= 0.35:
+            phase = "TRENDING (clean directional flow)"
+        else:
+            phase = "RANGING / choppy (mean-reverting, fade the edges, small targets)"
+        out.append(f"Phase (M15): {phase}; ATR ratio x{ratio:.2f} vs its 100-bar average, efficiency {er:.2f}")
+        last6 = slice(-6, None)
+        ups = int((m15["cl"][last6] >= m15["o"][last6]).sum())
+        net = float(m15["cl"][-1] - m15["o"][-6]) / m15["atr"] if m15["atr"] else 0.0
+        out.append(f"Momentum (last 6 M15 candles): {ups} up / {6 - ups} down, net move {net:+.1f}xATR15")
+        v = m15["vol"]
+        if (v > 0).sum() >= n // 2 and n >= 25:
+            ma = float(v[-21:-1].mean()) or 1.0
+            out.append(f"Participation: last M15 volume x{float(v[-1]) / ma:.1f} of its 20-bar average, "
+                       f"last 3 avg x{float(v[-3:].mean()) / ma:.1f} ({'above' if float(v[-3:].mean()) > ma else 'below'} average)")
+    # scenario probabilities + invalidation
+    try:
+        rows, votes = _v295_tf_stats(symbol)
+        net, _txt = _v295_tally(a, votes)
+        if abs(net) < 1.5:
+            out.append("Scenario probabilities (Python estimate from the tally, NOT a guarantee): no statistical edge, BUY 50% / SELL 50% → stance WAIT")
+        else:
+            p = int(round(50 + min(25.0, abs(net) * 5)))
+            lean = "BUY" if net > 0 else "SELL"
+            alt = "SELL" if net > 0 else "BUY"
+            out.append(f"Scenario probabilities (Python estimate from the tally, NOT a guarantee): primary {lean} {p}% / alternative {alt} {100 - p}%")
+            if h1:
+                if lean == "BUY":
+                    lows = sorted([q for _i, q, t, _g in h1["labels"] if t == "L" and q < price], reverse=True)
+                    if lows:
+                        out.append(f"Invalidation of the BUY idea: H1 close below the last swing low {f(lows[0])}")
+                else:
+                    highs = sorted([q for _i, q, t, _g in h1["labels"] if t == "H" and q > price])
+                    if highs:
+                        out.append(f"Invalidation of the SELL idea: H1 close above the last swing high {f(highs[0])}")
+    except Exception as exc:
+        print("V29.6 probabilities:", type(exc).__name__, exc)
+    out.append(f"Horizons: swing bias (H4/H1) = {bias('H4') or 'n/a'}/{bias('H1') or 'n/a'}; intraday timing (M15/M5) = "
+               f"{bias('M15') or 'n/a'}/{bias('M5') or 'n/a'}")
+    return out
+
+
+_V296_PRO_RULES = """
+
+=== PRO EXPLAIN MODE (the user asked you to explain/analyse the market; this OVERRIDES the 6-section format above for this answer) ===
+Write like a senior institutional analyst's desk note: calm, precise, teaching. Khmer first, English for technical terms (BOS, CHoCH, FVG, OB, liquidity, premium/discount, ATR). Target 2200-2800 characters, never more than 3200. Use exactly these blocks, in this order, each starting with a **bold** heading line:
+1. 🧭 **Market View**: one sentence verdict (BUY lean / SELL lean / WAIT) + confidence = the Python scenario probability (say it is an estimate) + horizon (swing vs intraday).
+2. 📖 **The Story**: 3-4 short sentences built from NARRATIVE FACTS: who controls the market (HTF), what price just did (LTF, last BOS/CHoCH), where price sits in the range (premium/discount), which liquidity is the likely next draw, and the volatility phase. Mark facts as "Observation" and your reading as "Interpretation".
+3. 🗺 **Key Levels**: a monospaced table inside a ``` code block, max 7 rows, columns Role | Level | Distance(xATR15). Use ONLY levels that appear in the brief (zones, PDH/PDL/Asia, round numbers, BSL/SSL, EQ).
+4. 🔀 **Scenarios**: A) primary scenario with its probability: trigger → targets → invalidation. B) alternative scenario with its probability: trigger → target → invalidation. If the brief has an ENGINE PLAN or conditional BUY/SELL scenario, use those exact Entry/SL/TP; if the stance is WAIT say what must happen first.
+5. ⏱ **Context**: session/kill-zone, news in the next 12h (name + impact; if a NEWS WINDOW is on, say stay out), weekend/liquidity note if present, data-quality warning if present (then lower confidence).
+6. 🛡 **Risk**: SL distance in ATR, risk 0.5-1% per trade, no averaging down, size down on news/weekend, crypto ATR is large so never use gold-sized stops.
+7. 🎓 **Pro note**: ONE sentence teaching one concept you used above (e.g. BOS vs CHoCH, why premium is for selling, what a liquidity sweep is).
+8. 🔄 **What changes my view**: 1-2 observable conditions that flip the bias.
+Rules: numbers ONLY from the brief; never invent a level; probabilities are Python estimates, not guarantees; if evidence conflicts, say WAIT and explain the conflict; if the market is CLOSED, give the plan for the next open instead of live levels; end with one short ⚠️ risk reminder (education, not financial advice).
+"""
+
+
+_V296_PREV_BRIEF = _lily_advisor_brief
+
+
+def _lily_advisor_brief(chat_id):
+    brief = _V296_PREV_BRIEF(chat_id)
+    q = getattr(_LILY_ADV_CTX, "question", "") or ""
+    try:
+        symbol, _others = _v295_pick_symbol(chat_id, q)
+        if (not symbol.startswith("__OTHER__:")) and "NO LIVE DATA" not in brief and "BRIEF ERROR" not in brief:
+            if _v296_wants_pro(q):
+                snap, _err = _v295_snapshot(symbol)
+                if snap:
+                    facts = _v296_narrative(symbol, snap)
+                    if facts:
+                        brief += ("\n=== NARRATIVE FACTS (Python, observations: ground 'The Story' in these) ===\n"
+                                  + "\n".join("- " + x for x in facts))
+                brief += _V296_PRO_RULES
+            _V296_CTX.brief, _V296_CTX.symbol = brief, symbol
+    except Exception as exc:
+        traceback.print_exc()
+        print("V29.6 pro brief:", type(exc).__name__, exc)
+    return brief
+
+
+# ---------------------------------------------------------------------------------------------------------
+# NUMBER GUARD
+# ---------------------------------------------------------------------------------------------------------
+_V296_NUM = re.compile(r"(?<![\w.])\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![\w.])\d+(?:\.\d+)?")
+
+
+def _v296_numbers(text):
+    vals = set()
+    for tok in _V296_NUM.findall(str(text or "")):
+        try:
+            vals.add(float(tok.replace(",", "")))
+        except ValueError:
+            pass
+    return vals
+
+
+def _v296_guard(answer, question):
+    if not LILY_NUMBER_GUARD:
+        return answer
+    brief, symbol = getattr(_V296_CTX, "brief", None), getattr(_V296_CTX, "symbol", None)
+    if not brief or not symbol or symbol not in SYMBOLS_MAP:
+        return answer
+    m = re.search(r"Live\s+" + re.escape(symbol) + r"\s*=\s*([\d,]+(?:\.\d+)?)", brief)
+    if not m:
+        return answer
+    price = float(m.group(1).replace(",", ""))
+    allowed = _v296_numbers(brief) | _v296_numbers(question)
+    prompts = getattr(_V296_CTX, "prompts", None)
+    if prompts:
+        allowed |= _v296_numbers(prompts[1])                       # user block: snapshot, history, the user's own numbers
+    for a_, b_ in re.findall(r"(\d[\d,]*\.?\d*)\s*-\s*(\d[\d,]*\.?\d*)", brief):   # zone midpoints are legitimate
+        try:
+            allowed.add((float(a_.replace(",", "")) + float(b_.replace(",", ""))) / 2.0)
+        except ValueError:
+            pass
+    plain = re.sub(r"<[^>]+>", " ", str(answer or ""))
+    dec = SYMBOLS_MAP[symbol]["decimals"]
+    bad = []
+    for v in sorted(_v296_numbers(plain)):
+        if not (0.88 * price <= v <= 1.12 * price):
+            continue                                              # only price-like numbers are checked
+        if any(abs(v - b) <= max(abs(b) * 0.0004, 10 ** -dec) for b in allowed if b > 0):
+            continue
+        bad.append(v)
+    if not bad:
+        return answer
+    shown = ", ".join(f"{v:,.{dec}f}" for v in bad[:3])
+    return str(answer) + f"\n\n🔎 <i>ផ្ទៀងផ្ទាត់៖ កម្រិត {html.escape(shown)} មិនមាននៅក្នុង Python brief — សូមពិនិត្យមុនប្រើ។</i>"
+
+
+_V296_PREV_GEMINI = gemini_generate
+
+
+def gemini_generate(system_text, user_text, *a, **kw):
+    if getattr(_V296_CTX, "active", False):
+        _V296_CTX.prompts = (system_text, user_text)
+    return _V296_PREV_GEMINI(system_text, user_text, *a, **kw)
+
+
+_V296_PREV_GSEARCH = _chat_gemini_search
+
+
+def _chat_gemini_search(system_text, user_text):
+    if getattr(_V296_CTX, "active", False):
+        _V296_CTX.prompts = (system_text, user_text)
+    return _V296_PREV_GSEARCH(system_text, user_text)
+
+
+_V296_PREV_CHAT_ANSWER = chat_answer
+
+
+def chat_answer(chat_id, thread_id, user_id, question):
+    _V296_CTX.active, _V296_CTX.brief, _V296_CTX.symbol, _V296_CTX.prompts = True, None, None, None
+    try:
+        out = _V296_PREV_CHAT_ANSWER(chat_id, thread_id, user_id, question)
+        try:
+            if isinstance(out, str):
+                out = _v296_guard(out, question)
+        except Exception as exc:
+            print("V29.6 number guard:", type(exc).__name__, exc)
+        return out
+    finally:
+        _V296_CTX.active, _V296_CTX.brief, _V296_CTX.symbol, _V296_CTX.prompts = False, None, None, None
+
+
+
+BUILD_VERSION = "V29.6 LILY PRO EXPLAIN · V29.5 LILY GOLD+BTC LIVE ADVISOR · V29.4 PRO CHART + WEEKEND BTC · V29.3 PHOTO+CAPTION DASHBOARD · V29.2 IMAGE CHART ATTACHED · V29.1 ALERT RECOVERY · DERIV PRIMARY DATA · IMAGE ANALYSIS PRO · LILY TRADINGVIEW-STYLE CHART"
+BUILD_LOG = [("V29.6", "Lily professional market explanation (desk-note format with Python NARRATIVE FACTS, scenario probabilities, key-levels table, pro note), number guard footnote for invented levels; FIX: BTC questions with now/signal no longer trigger the manual price prompt")] + [("V29.5", "Lily live advisor: per-message symbol routing (Gold/BTC, sticky follow-ups, weekend default BTC, honest brief for unsupported symbols), per-symbol snapshot + Binance cross-check, brief adds market status, per-TF table, regime/volatility, key levels in ATR, confluence tally, data-quality line and a second-market read")] + [("V29.4", "Pro TradingView chart (volume + RSI panels, EMA20/50/200, VWAP, sessions, HH/HL/LH/LL, BOS/CHoCH, EQH/EQL, Premium/Discount, mitigated zones, position tool with %/RR, LIVE/CLOSED chip). Weekend Mode: Instant + Analyze Alert auto-add BTCUSD while Forex/Gold is closed (Sat/Sun), skip CLOSED symbols, weekend notice once per chat, BTC first in symbol menus")] + [("V29.3", "Image Analyze: dashboard is one photo message (TradingView-style chart + short caption + buttons); full text in Details; text dashboard kept as fallback")] + [("V29.2", "Image Analyze: Deriv TradingView-style chart is sent as a reply attached to the dashboard card with Entry/SL/TP caption; visible error note if it fails")] + [("V29.1", "Alert recovery: ICT PRO outer worker marked + never exits; watchdog restarts dead Analyze/ICT/ICT PRO/Instant workers and prints Deriv health; DERIV_CANDLES_BG_SHARE configurable (0.8)")] + [("V29", "Deriv is now the PRIMARY candle + price source (ticks_history candles over a persistent socket, incremental refresh, paced under "
                      "the Deriv limit, Yahoo = labelled fallback; ICT/ICT PRO/Scan Zone scanners stay Yahoo-only unless DERIV_CANDLES_SCANNERS=1). "
                      "Lily snapshot, advisor and /chart use Deriv; chart redrawn in TradingView style (right price scale, last-price tag + countdown, "
                      "OB/FVG zones, PDH/PDL/Asia, EMA 20/50, Long/Short boxes). Analyze Pic: Deriv Verification of screenshot facts "
