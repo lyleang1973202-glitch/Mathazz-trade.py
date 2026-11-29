@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-MATHAZZ AI PRO · WEB DASHBOARD V30.6 (Instant + Lily 4K)
+MATHAZZ AI PRO · WEB DASHBOARD V31.0 (Instant + Lily 4K)
 =======================================
 The existing bot file is NOT modified. This file:
   1. imports the bot module (MATHAZZ_AI_V*.py) as a library,
   2. starts a small web server (standard library only) on $PORT in a background thread,
   3. then calls the bot's own main() so Telegram keeps working exactly as before.
 
-Railway start command:   python mathazz_web_V30.6.py
+Railway start command:   python mathazz_web_V31.0.py
 Required variable:       WEB_PASSWORD   (login password for the website)
 Optional variables:      WEB_CORE_FILE  (bot filename; default = newest MATHAZZ_AI_V*.py next to this file)
                          WEB_CHAT_ID    (Telegram id Lily uses for memory/target; default = first ADMIN_IDS)
@@ -595,7 +595,7 @@ def start_web():
 PAGE = r'''<!doctype html>
 <html lang="km"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>MATHAZZ AI PRO V30.6 · Instant + Lily TradingView</title>
+<title>MATHAZZ AI PRO V30.7 · Instant + Lily TradingView</title>
 <style>
 :root{--bg:#0b0e14;--panel:#131722;--panel2:#1b2030;--line:#2a2e39;--tx:#d1d4dc;--mut:#8a8f9c;--up:#26a69a;--dn:#ef5350;--acc:#2962ff;--gold:#f0b90b}
 *{box-sizing:border-box}html,body{height:100%;margin:0}
@@ -681,7 +681,7 @@ textarea{flex:1;background:var(--panel2);border:1px solid var(--line);border-rad
  #stat{display:none}
 }
 
-/* V30.6: Instant is a signal-only workspace; Lily + TradingView restores V30.1 split layout. */
+/* V30.7: Instant is a signal-only workspace; Lily + TradingView restores V30.1 split layout. */
 body.instant-mode main{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:calc(100% - 94px)}
 body.instant-mode main>.col:first-child{display:none}
 body.instant-mode #mainright{grid-row:1;min-height:0}
@@ -705,7 +705,7 @@ body.lily-mode .tabs{padding:6px 8px;min-height:0}
  body.lily-mode #chat{min-height:420px}
 }
 
-/* V30.6 visual rebuild: clean terminal hierarchy, consistent spacing and responsive workspaces. */
+/* V30.7 visual rebuild: clean terminal hierarchy, consistent spacing and responsive workspaces. */
 :root{--bg:#080d16;--panel:#101927;--panel2:#172337;--line:#26364c;--tx:#e7edf6;--mut:#91a0b5;--up:#20c997;--dn:#ff647c;--acc:#3978f6;--gold:#f4c45e;--shadow:0 12px 32px rgba(0,0,0,.24)}
 html,body{min-height:100%;background:radial-gradient(ellipse at 50% -20%,#14243a 0%,#080d16 58%);}
 body{font-size:13px;letter-spacing:.01em}
@@ -783,7 +783,28 @@ body.lily-mode #msgs{min-height:0}
  #sigbody{padding:14px!important}.price{font-size:25px}
  .dashnav{overflow-x:auto}.dashbtn{flex:0 0 auto}
 }
-/* V30.6 · 4K-ready Instant workspace: scalable typography, wide canvas, crisp cards. */
+
+/* V31.0 · Match the user's light dashboard reference. */
+body.instant-mode #sig{background:#fff;border:1px solid #e0e3e8;box-shadow:none;color:#172033;border-radius:18px}
+body.instant-mode #sig>.tabs{display:none}
+body.instant-mode #sigbody{max-width:none;width:100%;padding:12px 14px 14px;color:#172033}
+.instant-top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 14px;min-height:24px}
+.instant-top-direction{font-size:clamp(18px,1.25vw,25px);font-weight:850;letter-spacing:-.025em;line-height:1.15}
+.instant-top-direction.buy{color:#059669}.instant-top-direction.sell{color:#dc2626}.instant-top-direction.wait{color:#64748b}
+.instant-live{font-size:12px;line-height:1;padding:5px 9px;border-radius:999px;background:#d8f4e4;color:#047857;font-weight:750}
+.instant-levels{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;width:100%;margin:0 auto}
+.instant-level{min-width:0;min-height:80px;padding:11px 12px;border:0;border-radius:13px;background:#f1f3f6;display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:7px;box-shadow:none}
+.instant-level b{font-size:12px;font-weight:500;letter-spacing:0;color:#64748b}
+.instant-level span{font-size:clamp(20px,1.25vw,27px);font-weight:650;line-height:1.15;letter-spacing:-.025em;color:#111827;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;text-align:left}
+.instant-level.entry{background:#e8effc}.instant-level.entry b{color:#3b82f6}
+.instant-level.target{background:#e3f4ef}.instant-level.target b{color:#10b981}
+.instant-level.confidence{background:#fbf4e3}.instant-level.confidence b,.instant-level.confidence span{color:#e6a000}
+.instant-stopline{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:9px;padding:9px 12px;border-top:1px solid #eceff3;color:#dc4545;font-size:13px}
+.instant-stopline strong{font-size:clamp(18px,1.15vw,24px);font-weight:650;color:#111827;font-variant-numeric:tabular-nums}
+.instant-note{text-align:left;margin-top:7px;color:#64748b;font-size:12px;line-height:1.5}
+@media(max-width:600px){.instant-levels{grid-template-columns:repeat(2,minmax(0,1fr))}.instant-level{min-height:76px}.instant-level span{font-size:clamp(20px,5.5vw,25px)}.instant-top-direction{font-size:20px}}
+
+/* V31.0 · 4K-ready Instant workspace: scalable typography, wide canvas, crisp cards. */
 .metric-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:18px 0}
 .metric{min-width:0;padding:16px 18px;border:1px solid #2b405b;border-radius:12px;background:linear-gradient(145deg,#17283e,#101c2d);display:flex;flex-direction:column;gap:7px}
 .metric b{font-size:11px;letter-spacing:.09em;color:#91a7c2;font-weight:750}
@@ -820,10 +841,13 @@ ul.rs{font-size:clamp(13px,.78vw,17px);line-height:1.9}
  .tabs{min-height:64px}
 }
 @media(max-width:900px){.metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.plan{grid-template-columns:repeat(2,minmax(0,1fr))}}
+/* Final V31.0 overrides keep the Instant screenshot layout intact at every viewport. */
+body.instant-mode #sig{background:#fff!important;border:1px solid #e0e3e8!important;box-shadow:none!important;border-radius:18px!important}
+body.instant-mode #sigbody{max-width:none!important;width:100%!important;padding:12px 14px 14px!important;color:#172033!important}
 
 </style></head><body>
 <header>
- <div class="brand">MATHAZZ AI <small>V30.6 PRO</small></div>
+ <div class="brand">MATHAZZ AI <small>V31.0 PRO</small></div>
  <select id="sym"></select>
  <div class="tfs" id="tfs"></div>
  <div class="sp"></div>
@@ -947,6 +971,28 @@ function listHtml(title,items){
 }
 function renderSignal(){
   const sg=S.sig||{},m=S.meta;let h='';
+  // V31.0 Instant: BUY/SELL replaces the old title; SL is the final line below five cards.
+  if(S.mode==='instant'){
+    const p=sg.plan||{};
+    const rawDirection=String(sg.direction||p.direction||sg.status||'WAIT').toUpperCase();
+    const isBuy=rawDirection.includes('BUY')||rawDirection.includes('LONG')||rawDirection.includes('BULL');
+    const isSell=rawDirection.includes('SELL')||rawDirection.includes('SHORT')||rawDirection.includes('BEAR');
+    const direction=isBuy?'BUY':isSell?'SELL':'WAIT';
+    const directionClass=isBuy?'buy':isSell?'sell':'wait';
+    const directionIcon=isBuy?'▲':isSell?'▼':'●';
+    h+='<div class="instant-top"><div class="instant-top-direction '+directionClass+'">'+directionIcon+' '+direction+'</div><span class="instant-live">LIVE</span></div>';
+    h+='<div class="instant-levels">';
+    [['ENTRY',p.entry,'entry'],['TP1',p.tp1,'target'],['TP2',p.tp2,'target'],['TP3',p.tp3,'target']].forEach(([label,value,kind])=>{
+      h+='<div class="instant-level '+kind+'"><b>'+label+'</b><span>'+fmt(value)+'</span></div>';
+    });
+    const confidence=sg.confidence==null?'-':String(sg.confidence).includes('%')?sg.confidence:sg.confidence+'%';
+    h+='<div class="instant-level confidence"><b>CONFIDENCE</b><span>'+esc(confidence)+'</span></div>';
+    h+='</div>';
+    h+='<div class="instant-stopline"><span>STOP LOSS</span><strong>'+fmt(p.sl)+'</strong></div>';
+    if(sg.error)h+='<div class="muted instant-note">'+esc(sg.error)+'</div>';
+    else if(!p.entry&&!p.sl&&!p.tp1&&!p.tp2&&!p.tp3)h+='<div class="instant-note">មិនទាន់មាន Entry / SL / TP ដែលបានបញ្ជាក់។</div>';
+    $('#sigbody').innerHTML=h;return;
+  }
   const price=sg.price!=null?sg.price:(m&&m.symbol===S.symbol?m.price:null);
   h+='<div class="statusline"><span class="price">'+fmt(price)+'</span><span class="badge">'+esc(S.symbol)+' · '+esc(S.tf)+'</span><span class="badge">'+esc(sg.engine||S.mode)+'</span></div>';
   if(sg.error){h+='<div class="muted">'+esc(sg.error)+'</div>';$('#sigbody').innerHTML=h;return}
