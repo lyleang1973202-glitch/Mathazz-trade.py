@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-MATHAZZ AI PRO · WEB DASHBOARD V30.4 (Instant Signals + V30.1 Lily layout)
+MATHAZZ AI PRO · WEB DASHBOARD V30.5 (Visual rebuild)
 =======================================
 The existing bot file is NOT modified. This file:
   1. imports the bot module (MATHAZZ_AI_V*.py) as a library,
   2. starts a small web server (standard library only) on $PORT in a background thread,
   3. then calls the bot's own main() so Telegram keeps working exactly as before.
 
-Railway start command:   python mathazz_web.py
+Railway start command:   python mathazz_web_V30.5.py
 Required variable:       WEB_PASSWORD   (login password for the website)
 Optional variables:      WEB_CORE_FILE  (bot filename; default = newest MATHAZZ_AI_V*.py next to this file)
                          WEB_CHAT_ID    (Telegram id Lily uses for memory/target; default = first ADMIN_IDS)
@@ -629,7 +629,8 @@ body.lily-mode #chat{display:flex;flex:1;min-height:0}
 body.lily-mode #mainright{grid-row:auto;min-height:0}
 .col{display:flex;flex-direction:column;min-height:0;min-width:0}
 .panel{background:var(--panel);border:1px solid var(--line);margin:8px;border-radius:10px;display:flex;flex-direction:column;min-height:0;min-width:0;box-shadow:0 8px 24px rgba(0,0,0,.12)}
-.tabs{display:flex;gap:2px;padding:8px 12px;border-bottom:1px solid var(--line);align-items:center;min-height:38px}\n#engineTitle{font-size:12px;letter-spacing:.08em;color:var(--tx)}
+.tabs{display:flex;gap:2px;padding:8px 12px;border-bottom:1px solid var(--line);align-items:center;min-height:38px}
+#engineTitle{font-size:12px;letter-spacing:.08em;color:var(--tx)}
 .tab{background:none;border:0;color:var(--mut);padding:5px 12px;border-radius:6px;cursor:pointer}
 .tab.on{background:var(--panel2);color:var(--tx)}
 #legend{margin-left:auto;font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -680,7 +681,7 @@ textarea{flex:1;background:var(--panel2);border:1px solid var(--line);border-rad
  #stat{display:none}
 }
 
-/* V30.4: Instant is a signal-only workspace; Lily + TradingView restores V30.1 split layout. */
+/* V30.5: Instant is a signal-only workspace; Lily + TradingView restores V30.1 split layout. */
 body.instant-mode main{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:calc(100% - 94px)}
 body.instant-mode main>.col:first-child{display:none}
 body.instant-mode #mainright{grid-row:1;min-height:0}
@@ -703,9 +704,89 @@ body.lily-mode .tabs{padding:6px 8px;min-height:0}
  body.lily-mode #mainright{display:flex}
  body.lily-mode #chat{min-height:420px}
 }
+
+/* V30.5 visual rebuild: clean terminal hierarchy, consistent spacing and responsive workspaces. */
+:root{--bg:#080d16;--panel:#101927;--panel2:#172337;--line:#26364c;--tx:#e7edf6;--mut:#91a0b5;--up:#20c997;--dn:#ff647c;--acc:#3978f6;--gold:#f4c45e;--shadow:0 12px 32px rgba(0,0,0,.24)}
+html,body{min-height:100%;background:radial-gradient(ellipse at 50% -20%,#14243a 0%,#080d16 58%);}
+body{font-size:13px;letter-spacing:.01em}
+header{height:62px;padding:0 22px;gap:16px;background:rgba(12,19,31,.96);border-bottom:1px solid #25344a;box-shadow:0 5px 20px rgba(0,0,0,.18);}
+.brand{font-size:15px;letter-spacing:.08em;color:#f6ca6a}.brand small{font-size:10px;letter-spacing:.12em;color:#8e9db2}
+#sym{min-width:112px;background:#142136;border:1px solid #31445e;border-radius:8px;padding:8px 10px;font-weight:650}
+.tfs{gap:4px}.tf{padding:7px 11px;border-radius:7px;font-size:12px}.tf.on{background:#263b59;color:#fff;box-shadow:inset 0 0 0 1px #49668e}
+#stat{font-size:11px;letter-spacing:.03em}.dot{width:7px;height:7px}
+.dashnav{height:58px;padding:8px 22px;gap:9px;background:rgba(9,15,25,.96);border-bottom:1px solid #25344a}
+.dashbtn{padding:9px 16px;border-radius:8px;background:#111d2d;border-color:#293b54;color:#aab8ca;font-weight:600;font-size:12px}
+.dashbtn.on{background:linear-gradient(135deg,#274a78,#1b3558);border-color:#5b86bd;color:#fff;box-shadow:0 4px 14px rgba(36,92,157,.2)}
+main{height:calc(100dvh - 120px);min-height:0;gap:0;grid-template-rows:minmax(300px,56%) minmax(260px,44%);}
+.col{min-height:0;padding:0 10px}
+.panel{background:linear-gradient(180deg,rgba(18,29,45,.98),rgba(13,22,35,.98));border:1px solid #293b52;border-radius:12px;margin:8px 10px;box-shadow:var(--shadow);overflow:hidden}
+.tabs{min-height:46px;padding:9px 16px;border-bottom:1px solid #26374e;background:rgba(23,36,55,.72);gap:8px}
+#engineTitle{font-size:11px;font-weight:800;letter-spacing:.13em;color:#e9c878}
+.tab{padding:6px 12px;font-size:11px;border:1px solid transparent}.tab.on{background:#243a57;border-color:#3c587a;color:#fff}
+#legend{font-size:11px;color:#91a3bb}
+.chartbox{min-height:260px;background:linear-gradient(180deg,#0d1726,#0a1320)}
+#pngbox{background:#0b1422}
+#sig{border-color:#2c405b}
+#sigbody{padding:18px 20px 24px;line-height:1.65}
+.sec{padding:13px 16px}
+.price{font-size:30px;letter-spacing:-.025em;color:#f4f7fb}
+.badge{padding:3px 9px;border-radius:6px;background:#1a2a40;border-color:#314761;font-size:10px;font-weight:650;letter-spacing:.03em}
+.plan{gap:10px;margin:12px 0}.plan div{padding:10px 12px;border:1px solid #293c54;border-radius:9px;background:linear-gradient(145deg,#17263a,#111e30)}.plan b{font-size:10px;letter-spacing:.08em;text-transform:uppercase}.plan div:not(.e):not(.s):not(.t){color:#e4edf8}
+ul.rs{line-height:1.7;color:#a5b3c6}
+#chat{border-color:#30435d}
+#chat>.tabs{min-height:52px;font-weight:750;color:#f2d38a}
+#msgs{padding:16px;gap:12px}
+.m{max-width:92%;padding:10px 13px;border-radius:12px;line-height:1.65;font-size:13px}
+.m.u{background:linear-gradient(135deg,#2867d8,#2455ad)}.m.a{background:#17263a;border-color:#2b405a}
+.chips{padding:4px 14px 10px;gap:7px}.chip{padding:5px 11px;background:#17263a;border-color:#30445f;color:#b9c7d9}
+.inp{padding:12px;border-top:1px solid #26374e;background:#101b2b;gap:8px}
+textarea{height:44px;background:#0d1828;border-color:#30445f;border-radius:9px;padding:10px 12px}
+.send{min-width:72px;border-radius:9px;background:linear-gradient(135deg,#3978f6,#285cc2);font-weight:700}
+/* Instant: one focused signal workspace, no chart/chat clutter. */
+body.instant-mode main{display:flex;height:calc(100dvh - 120px);padding:12px 18px 18px}
+body.instant-mode main>.col:first-child{display:none}
+body.instant-mode #mainright{display:flex;flex:1;min-height:0;padding:0;max-width:1500px;width:100%;margin:0 auto}
+body.instant-mode #sig{display:flex;flex:1;max-height:none;min-height:0;margin:0;border-radius:14px}
+body.instant-mode #sigbody{padding:24px clamp(18px,3vw,42px);max-width:1440px;width:100%;margin:0 auto}
+body.instant-mode #chat{display:none}
+/* Lily workspace: chart is the primary canvas, assistant is a stable side panel. */
+body.lily-mode main{display:grid;grid-template-columns:minmax(0,1.85fr) minmax(340px,.85fr);grid-template-rows:minmax(0,1fr);height:calc(100dvh - 120px);padding:10px 12px 14px;gap:10px}
+body.lily-mode main>.col:first-child{display:flex;min-height:0;padding:0}
+body.lily-mode #mainright{display:flex;min-height:0;padding:0}
+body.lily-mode .panel{margin:0;height:100%}
+body.lily-mode #sig{display:none}
+body.lily-mode #chat{display:flex;flex:1;min-height:0}
+body.lily-mode #msgs{min-height:0}
+@media(max-width:900px){
+ body{overflow:auto}
+ header{height:auto;min-height:58px;padding:8px 12px;gap:8px;flex-wrap:wrap}
+ .brand{font-size:13px}.dashnav{height:auto;min-height:52px;padding:8px 10px;gap:6px}
+ .dashbtn{padding:8px 11px;font-size:11px}
+ main{height:auto;min-height:calc(100dvh - 116px);display:flex;flex-direction:column;padding:0 5px 10px}
+ main>.col:first-child{min-height:360px;padding:0}
+ .chartbox{height:48vh;min-height:320px;flex:none}
+ #sig{min-height:340px;flex:none}
+ body.instant-mode main{height:auto;min-height:calc(100dvh - 116px);padding:10px}
+ body.instant-mode #mainright{min-height:calc(100dvh - 145px)}
+ body.instant-mode #sig{min-height:calc(100dvh - 160px)}
+ body.instant-mode #sigbody{padding:18px}
+ body.lily-mode main{display:flex;flex-direction:column;height:auto;min-height:calc(100dvh - 116px);padding:8px;gap:10px}
+ body.lily-mode main>.col:first-child{min-height:390px}
+ body.lily-mode #mainright{min-height:540px}
+ body.lily-mode #chat{min-height:540px}
+ #msgs{max-height:none;min-height:300px}
+ #stat{display:none}
+}
+@media(max-width:520px){
+ .tfs{max-width:100%;overflow-x:auto}.tf{padding:6px 8px}
+ .plan{grid-template-columns:repeat(2,minmax(0,1fr))}
+ #sigbody{padding:14px!important}.price{font-size:25px}
+ .dashnav{overflow-x:auto}.dashbtn{flex:0 0 auto}
+}
+
 </style></head><body>
 <header>
- <div class="brand">MATHAZZ AI <small>V30.4 PRO</small></div>
+ <div class="brand">MATHAZZ AI <small>V30.5 PRO</small></div>
  <select id="sym"></select>
  <div class="tfs" id="tfs"></div>
  <div class="sp"></div>
