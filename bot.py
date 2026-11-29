@@ -25459,15 +25459,42 @@ _PG_PREV_INSTANT_TEXT = _instant_monitor_alert_text
 
 
 def _instant_monitor_alert_text(symbol, snap, direction):
-    text = _PG_PREV_INSTANT_TEXT(symbol, snap, direction)
-    extra = _pg_gate_lines((snap or {}).get("gate"))
-    if not extra:
-        return text
-    lines = text.split("\n")
-    at = next((i for i, l in enumerate(lines) if l.startswith("📊 Confidence")), None)
-    if at is None:
-        return text
-    return "\n".join(lines[:at + 1] + extra + lines[at + 1:])
+    """V30.0 legacy-style MICRO ticket for Instant only; strategy data is unchanged."""
+    snap = snap or {}
+    dec = _pa_dec(symbol)
+    buy = str(direction).upper() == "BUY"
+    side = "🟢 BUY" if buy else "🔴 SELL"
+    live = snap.get("live", snap.get("price", snap.get("current_price")))
+    conf = int(_pa_f(snap.get("confidence")) or 0)
+    mode = "Market" if snap.get("mode") == "NOW" else "Limit"
+    h4 = _a_bias(snap.get("h4_bias"))
+    h1 = _a_bias(snap.get("h1_bias"))
+    lines = [
+        "⚡️ <b>MICRO</b> · M1/M5",
+        f"✅ <b>INSTANT · {side}</b>",
+        f"{_a_symbol(symbol)} · 💰 {_a_px(live, dec)}",
+        _A_LINE,
+        f"📍 Entry  {_a_px(snap.get('entry'), dec)}",
+        f"🛑 SL     {_a_px(snap.get('sl'), dec)}",
+        f"🎯 TP1    {_a_px(snap.get('tp1'), dec)}",
+        f"🏆 TP2    {_a_px(snap.get('tp2'), dec)}",
+        _A_LINE,
+        "⚡️ <b>Market</b> · " + ("Market execution" if mode == "Market" else "Limit entry"),
+        f"📊 Confidence <b>{conf}/100</b> {_a_bar(conf)}",
+        f"⏱ H4 {_a_bias(snap.get('h4_bias'))} · H1 {_a_bias(snap.get('h1_bias'))}",
+    ]
+    m5, m1 = _pa_struct(snap.get("m5_event")), _pa_struct(snap.get("m1_event"))
+    if m5 or m1:
+        lines.append("🔬 Structure · " + " · ".join(x for x in ((f"M5 {html.escape(m5)}" if m5 else ""), (f"M1 {html.escape(m1)}" if m1 else "")) if x))
+    if snap.get("plan_labels"):
+        lines.append("🧱 Zone · " + html.escape(" + ".join(str(x) for x in snap["plan_labels"])))
+    lines += [
+        _A_LINE,
+        "👀 Tracking · 🎯 TP · 🛑 SL · ❌ Cancel",
+        "⚠️ Check spread and execution cost before entry",
+        "📝 Mode: " + mode,
+    ]
+    return "\n".join(x for x in lines if x)
 
 
 # ---------------------------------------------------------------- ANALYZE ----------------------------------------
@@ -25572,66 +25599,54 @@ _PG_PREV_ANALYZE_TEXT = _analyze_plan_text
 
 
 def _analyze_plan_text(symbol, kind, st, live, dec, reason=""):
-    """Compact Analyze alert with explicit grade, ticket and honest probability availability."""
+    """Legacy-style Analyze lifecycle card; Analyze-specific grade/context retained."""
     st = st or {}
-    direction = st.get("direction", "WAIT")
-    dot, arrow = ("🟢", "📈") if direction == "BUY" else ("🔴", "📉")
+    direction = str(st.get("direction") or "WAIT").upper()
+    dot, side = ("🟢", "BUY") if direction == "BUY" else ("🔴", "SELL") if direction == "SELL" else ("⚪", "WAIT")
     gate = _PG_LAST.get(symbol) or {}
     fresh_gate = time.time() - gate.get("t", 0) <= 900 and gate.get("dir") == direction
     grade = gate.get("grade") if fresh_gate else st.get("grade")
-    grade = grade or "—"
     score = gate.get("score") if fresh_gate else st.get("quality_score")
     chance = st.get("chance", st.get("tp1_probability"))
     safe = st.get("safe", st.get("tp1_safe_probability"))
-    # The database lifecycle record currently stores levels, not calibrated probabilities.
-    # Show N/A unless a real empirical probability is attached by the caller.
-    entry_mode = "Market" if st.get("status") == "LIVE" else "Limit"
-    status_titles = {
-        "NEAR": "APPROACHING ENTRY", "ENTRY": "BEST ENTRY · CONFIRMED",
-        "TP1": "TP1 HIT", "TP2": "TP2 HIT · SETUP COMPLETE",
-        "SL": "STOP LOSS HIT", "BE": "BREAK EVEN",
-        "CUT": "CUT · SETUP DETERIORATED", "CANCEL": "SETUP CANCELLED",
+    status = {
+        "NEAR": ("👀", "APPROACHING ENTRY"), "ENTRY": ("🎯", "BEST ENTRY · CONFIRMED"),
+        "TP1": ("🎯", "ប៉ះ TP1 ✅"), "TP2": ("🏆", "ប៉ះ TP2 · ចប់ជោគជ័យ 🎉"),
+        "SL": ("🛑", "STOP LOSS HIT"), "BE": ("🟰", "BREAK EVEN"),
+        "CUT": ("✂️", "SETUP DETERIORATED"), "CANCEL": ("❌", "SETUP CANCELLED"),
     }
-    titles = {"NEAR": "👀", "ENTRY": "🎯", "TP1": "🎯", "TP2": "🏆",
-              "SL": "🛑", "BE": "🟰", "CUT": "✂️", "CANCEL": "❌"}
-    title = status_titles.get(kind, str(kind))
-    icon = titles.get(kind, "🔔")
+    icon, title = status.get(kind, ("🔔", str(kind)))
+    entry_mode = "Market" if st.get("status") == "LIVE" else "Limit"
     lines = [
-        f"⚡️ <b>SIGNAL · ANALYZE</b>",
-        f"{icon} <b>{title}</b> · {dot} <b>{html.escape(str(direction))}</b> {arrow}",
+        "⚡️ <b>ANALYZE</b> · MTF / SMC",
+        f"{icon} <b>{title}</b> · {dot} <b>{side}</b>",
         f"{_a_symbol(symbol)} · 💰 {_a_px(live, dec)}",
-        f"👍 Grade <b>{html.escape(str(grade))}</b>" + (f" · Quality {int(score)}/100" if score is not None else ""),
-        "",
-        f"📍 Entry  {_a_px(st.get('entry'), dec)} ({entry_mode})",
-        f"🛑 SL     {_a_px(st.get('sl'), dec)}",
-        f"✅ TP1    {_a_px(st.get('tp1'), dec)}",
-        f"✅ TP2    {_a_px(st.get('tp2'), dec)}",
         _A_LINE,
-        f"🎯 <b>Chance to TP1 {int(chance)}%</b> <i>(safe {int(safe)}%)</i>" if chance is not None and safe is not None else
-        "🎯 <b>Chance to TP1 —</b> <i>(not calibrated / insufficient samples)</i>",
+        f"📍 Entry  {_a_px(st.get('entry'), dec)}",
+        f"🛑 SL     {_a_px(st.get('sl'), dec)}",
+        f"🎯 TP1    {_a_px(st.get('tp1'), dec)}",
+        f"🏆 TP2    {_a_px(st.get('tp2'), dec)}",
+        _A_LINE,
+        f"🏅 Grade <b>{html.escape(str(grade or '—'))}</b>" + (f" · Quality <b>{int(score)}/100</b>" if score is not None else ""),
+        f"📊 Chance TP1 <b>{int(chance)}%</b>" if chance is not None else "📊 Chance TP1 <b>—</b> · not calibrated",
     ]
-    if chance is not None:
-        pct = max(0, min(100, int(chance)))
-        lines.append("🟩" * (pct // 10) + "⬜️" * (10 - pct // 10))
-    if kind in ("TP1", "TP2", "SL", "CUT", "CANCEL"):
-        lines.append({
-            "TP1": "✅ TP1 reached · consider protecting profit and managing toward TP2",
-            "TP2": "🏆 TP2 reached · setup complete",
-            "SL": "📉 Stop loss reached · setup closed; wait for a fresh setup",
-            "CUT": "✂️ Opposing structure held · consider closing/reducing exposure",
-            "CANCEL": "❌ Setup invalidated before entry · do not use the old Entry",
-        }[kind])
-    elif kind == "NEAR":
-        lines.append("⏳ Wait for M5/M15 confirmation before entry · do not chase")
-    elif kind == "ENTRY":
-        lines.append("✅ Directional M5/M15 structure confirmed · check spread and execution before entry")
-    if reason:
-        lines.append(f"📝 Reason: {_a_reason(reason)}")
-    lines += [_A_LINE, _pa_risk_line(st.get("entry"), st.get("sl"), st.get("tp1"), st.get("tp2"), dec),
-              _pa_live_line(symbol, direction, st.get("entry"), st.get("sl"), live, dec,
-                            show_r=kind in ("ENTRY", "TP1", "TP2", "SL", "BE", "CUT"))]
+    if chance is not None and safe is not None:
+        lines.append(f"🛡️ Safe estimate <b>{int(safe)}%</b>")
     if fresh_gate and kind in ("NEAR", "ENTRY"):
         lines.extend(_pg_gate_lines(gate))
+    if reason:
+        lines.append("📝 មូលហេតុ: " + _a_reason(reason))
+    elif kind in ("TP1", "TP2"):
+        lines.append("📝 មូលហេតុ: ដល់គោលដៅ " + kind)
+    elif kind == "SL":
+        lines.append("📝 មូលហេតុ: តម្លៃប៉ះ Stop Loss")
+    elif kind == "NEAR":
+        lines.append("📝 រង់ចាំ Confirmation M5/M15 មុនចូល")
+    elif kind == "ENTRY":
+        lines.append("📝 Structure confirmation · check spread before entry")
+    lines += [_A_LINE, f"⚙️ Entry type · {entry_mode}",
+              _pa_live_line(symbol, direction, st.get("entry"), st.get("sl"), live, dec,
+                            show_r=kind in ("ENTRY", "TP1", "TP2", "SL", "BE", "CUT"))]
     return "\n".join(x for x in lines if x)
 
 
