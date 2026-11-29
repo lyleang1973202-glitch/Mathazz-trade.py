@@ -15189,18 +15189,7 @@ def _analyze_zone_events(chat_id, symbol, a):
             "APPROACH": ("👀 តម្លៃកំពុងជិត Zone", "⏳ រៀបចំផែនការ · ចាំតម្លៃមកដល់ Zone សិន"),
             "FOUND": ("🔎 រកឃើញ Zone ល្អ", "⏳ តម្លៃនៅឆ្ងាយ · ចាំមកដល់សិន កុំដេញតាម"),
         }[stage]
-        pro = (z.get("pros") or [""])[0]
-        lines = [f"<b>ANALYZE · {head}</b>",
-                 f"{_a_symbol(symbol)} · {_a_side(d)} · 💰 {_a_px(live, dec)}",
-                 _A_LINE,
-                 f"📦 {html.escape(str(z.get('tf', '')))} {html.escape(str(z.get('model', 'zone')))} · "
-                 f"{html.escape(str(z.get('grade', '')))} {int(score)}",
-                 f"      <code>{fmt(z['low'], dec)} – {fmt(z['high'], dec)}</code>"]
-        if stage != "INSIDE":
-            lines.append(f"📏 ឆ្ងាយ ~{fmt(abs(z.get('signed', 0)), dec)} ({float(z.get('dist_atr', 0)):.1f} ATR)")
-        if pro:
-            lines.append(f"📝 {html.escape(str(pro))[:90]}")
-        lines += [_A_LINE, note]
+        lines = _pa_zone_lines(symbol, stage, d, z, score, live, dec, note)
         if _swing_event_send(chat_id, symbol, key, "\n".join(lines), cooldown=ANALYZE_ZONE_COOLDOWN_S, price_event=True):
             sent_n += 1
             for st2 in ({"INSIDE": ("APPROACH", "FOUND"), "APPROACH": ("FOUND",), "FOUND": ()}[stage]):
@@ -18144,7 +18133,7 @@ VALIDATOR_MIN_SCORE = max(50, min(95, int(os.environ.get("VALIDATOR_MIN_SCORE") 
 VALIDATOR_LIVE_TRADING = False  # hard safety lock: this version is paper-only
 VALIDATOR_PHASE = "PAPER"
 LYLI_LIVE_TFS = ("M1", "M5", "M15", "H1", "H4")
-LYLI_ALLOWED_SYMBOLS = tuple(x.strip().upper() for x in (os.environ.get("LYLI_SYMBOLS") or "XAUUSD").split(",") if x.strip())
+LYLI_ALLOWED_SYMBOLS = tuple(x.strip().upper() for x in (os.environ.get("LYLI_SYMBOLS") or "XAUUSD,BTCUSD").split(",") if x.strip())
 _LYLI_CHART_CACHE = {}
 _LYLI_CHAT_CTX = threading.local()
 _LYLI_VISION_LOCK = threading.RLock()
@@ -24934,6 +24923,697 @@ BUILD_LOG = [("V29.6", "Lily professional market explanation (desk-note format w
                      "OB/FVG zones, PDH/PDL/Asia, EMA 20/50, Long/Short boxes). Analyze Pic: Deriv Verification of screenshot facts "
                      "(instrument, price, axis, zones, swings, trend) + Deriv TradingView-style chart with the Python plan; evidence can only lower "
                      "confidence. /derivfeed status")] + BUILD_LOG
+
+
+
+# =============================================================================
+# V29.7 · LILY CAN DRAW TRADINGVIEW-STYLE CHARTS FOR BTC (not only Gold)
+# Why Lily said she could not draw TradingView BTC:
+#  - LYLI_ALLOWED_SYMBOLS defaulted to XAUUSD only, so /chart and the live snapshot
+#    rejected BTCUSD ("currently supports: XAUUSD").
+#  - Khmer names (ប៊ីតខញ, ប៊ីតខូអ៊ីន ...) were not recognised, so the request silently became a GOLD chart.
+#  - the typo "គូ" (without ស/រ) was not treated as "draw".
+#  - the optional Chart-IMG image is hard-wired to OANDA:XAUUSD, so it must never be sent for BTC.
+# Env: LYLI_SYMBOLS=XAUUSD,BTCUSD (default). The chart itself is drawn from Deriv cryBTCUSD candles.
+# =============================================================================
+if "BTCUSD" not in LYLI_ALLOWED_SYMBOLS and not (os.environ.get("LYLI_SYMBOLS") or "").strip():
+    LYLI_ALLOWED_SYMBOLS = tuple(LYLI_ALLOWED_SYMBOLS) + ("BTCUSD",)
+
+_LYLI_CHART_VERBS = tuple(_LYLI_CHART_VERBS) + ("គូ",)            # "គូ" typo / short form of គូស · គូរ
+_LYLI_CHART_NOUNS = tuple(_LYLI_CHART_NOUNS) + ("tv ", "ត្រេដវូ")
+
+_V297_CTX = threading.local()
+_V297_PREV_DETECT = _lyli_detect_symbol_tf
+
+
+def _lyli_detect_symbol_tf(text_):
+    symbol, tf = _V297_PREV_DETECT(text_)
+    if not symbol:
+        try:
+            ms = _v295_mentions(text_)            # Gold/BTC incl. Khmer words (ប៊ីតខញ, មាស ...)
+        except Exception:
+            ms = []
+        if ms:
+            symbol = ms[0]
+    return symbol, tf
+
+
+_V297_PREV_CHART_CMD = _lyli_chart_command
+
+
+def _lyli_chart_command(chat_id, text_, user_id=None):
+    try:
+        s, _tf = _lyli_detect_symbol_tf(text_)
+    except Exception:
+        s = None
+    _V297_CTX.symbol = s if s in SYMBOLS_MAP else "XAUUSD"
+    try:
+        return _V297_PREV_CHART_CMD(chat_id, text_, user_id)
+    finally:
+        _V297_CTX.symbol = None
+
+
+_V297_PREV_CHARTIMG = _lyli_chartimg_snapshot
+
+
+def _lyli_chartimg_snapshot(timeframe, drawings=None):
+    sym = getattr(_V297_CTX, "symbol", None)
+    if sym and sym != "XAUUSD":
+        return None, f"SKIPPED: Chart-IMG feed is {CHARTIMG_SYMBOL}, not {sym}; the Deriv TradingView-style chart is used"
+    return _V297_PREV_CHARTIMG(timeframe, drawings)
+
+
+_V297_PREV_PROMPT = _chat_system_prompt
+
+
+def _chat_system_prompt(chat_id):
+    return _V297_PREV_PROMPT(chat_id) + (
+        "\n\n=== CHART SYMBOLS ===\n"
+        "The built-in TradingView-style chart works for XAUUSD (Gold) AND BTCUSD (Bitcoin), drawn from Deriv candles. "
+        "For BTC tell the Admin to type /chart BTCUSD M15 (or ask naturally, e.g. 'draw chart BTC M15' / 'គូស chart BTC M15'). "
+        "NEVER say you cannot draw a BTC chart.\n")
+
+
+BUILD_VERSION = "V29.7 LILY BTC CHART · " + BUILD_VERSION
+BUILD_LOG = [("V29.7", "Lily /chart + natural chart requests now work for BTCUSD (LYLI_SYMBOLS default XAUUSD,BTCUSD); Khmer BTC names recognised (no silent fallback to gold); 'គូ' accepted as draw; Chart-IMG (XAUUSD feed) skipped for non-gold; Lily prompt knows BTC chart ability")] + BUILD_LOG
+
+
+
+# =============================================================================
+# V29.8 · PROFESSIONAL ALERT DESIGN — INSTANT + ANALYZE
+#   One desk-style layout for every Instant and Analyze alert:
+#     header (event · side) -> symbol/session/regime -> monospaced TRADE TICKET (Entry/SL/TP with distance + R multiple)
+#     -> risk line (risk in price + ATR, R:R) -> quality / HTF bias / structure / zone -> execution + management plan
+#     -> live line (price · R open · time UTC+7) -> disclaimer.
+#   Text only: no trading logic, levels, cooldowns or state machines are touched.
+#   The live-price line starts with 💰 on purpose: the Instant duplicate filter ignores that line, so a price tick
+#   or a clock minute never makes an identical alert look "new".
+# =============================================================================
+_PA_TZ = timezone(timedelta(hours=7))                 # Cambodia, no DST
+
+
+def _pa_f(v):
+    try:
+        if v is None:
+            return None
+        x = float(v)
+        return x if x == x else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _pa_time():
+    return datetime.now(_PA_TZ).strftime("%H:%M")
+
+
+def _pa_dec(symbol):
+    try:
+        return int(SYMBOLS_MAP[symbol]["decimals"])
+    except Exception:
+        return 2
+
+
+def _pa_sign(direction):
+    return 1.0 if str(direction).upper() == "BUY" else -1.0
+
+
+def _pa_risk(entry, sl):
+    e, s = _pa_f(entry), _pa_f(sl)
+    return abs(e - s) if (e is not None and s is not None) else None
+
+
+def _pa_rr(entry, sl, tp):
+    e, t, r = _pa_f(entry), _pa_f(tp), _pa_risk(entry, sl)
+    if e is None or t is None or not r:
+        return None
+    return abs(t - e) / r
+
+
+def _pa_open_r(direction, entry, sl, live):
+    """Open P/L in R at the alert price (None when the plan or the price is incomplete)."""
+    e, l, r = _pa_f(entry), _pa_f(live), _pa_risk(entry, sl)
+    if e is None or l is None or not r:
+        return None
+    return _pa_sign(direction) * (l - e) / r
+
+
+def _pa_ticket(entry, sl, tp1, tp2, dec, mode=None):
+    """Monospaced trade ticket. Distances are shown from Entry, with the R multiple of the stop distance."""
+    e, risk = _pa_f(entry), _pa_risk(entry, sl)
+
+    def row(label, price, kind):
+        p = _pa_f(price)
+        if p is None:
+            return None
+        if kind == "E":
+            tail = f"({mode})" if mode else ""
+        else:
+            d = abs(p - e) if e is not None else None
+            r = (d / risk) if (d is not None and risk) else None
+            tail = ("-" if kind == "S" else "+") + (fmt(d, dec) if d is not None else "") + (f"  {r:.1f}R" if r is not None else "")
+        return f"{label:<6}{fmt(p, dec):>13}  {tail}".rstrip()
+    rows = [x for x in (row("ENTRY", entry, "E"), row("SL", sl, "S"), row("TP1", tp1, "T"), row("TP2", tp2, "T")) if x]
+    return ("<pre>" + "\n".join(rows) + "</pre>") if rows else ""
+
+
+def _pa_risk_line(entry, sl, tp1, tp2, dec, atr=None):
+    risk = _pa_risk(entry, sl)
+    if not risk:
+        return ""
+    head = f"⚖️ Risk {fmt(risk, dec)}"
+    a = _pa_f(atr)
+    if a:
+        head += f" ({risk / a:.1f} ATR)"
+    r1, r2 = _pa_rr(entry, sl, tp1), _pa_rr(entry, sl, tp2)
+    if r1:
+        head += f" · R:R 1:{r1:.1f}" + (f" / 1:{r2:.1f}" if r2 else "")
+    return head
+
+
+def _pa_struct(ev):
+    e = str(ev or "").replace("_", " ").strip().upper()
+    return "" if (not e or e in ("N/A", "UNKNOWN", "INSUFFICIENT DATA", "NONE")) else e
+
+
+def _pa_trend_flag(direction, h4, h1):
+    want = "BULL" if str(direction).upper() == "BUY" else "BEAR"
+    opp = "BEAR" if want == "BULL" else "BULL"
+    h4u, h1u = str(h4 or "").upper(), str(h1 or "").upper()
+    if want in h4u and want in h1u:
+        return "✅ Aligned with H4 + H1 trend"
+    if opp in h4u and opp in h1u:
+        return "⚠️ Counter-trend vs H4 + H1 · reduce size · take TP1 quickly"
+    return "◽ Mixed higher-timeframe bias · trade only with clean confirmation"
+
+
+def _pa_live_line(symbol, direction, entry, sl, live, dec, show_r=False):
+    parts = [f"💰 Live {_a_px(live, dec)}"]
+    if show_r:
+        r = _pa_open_r(direction, entry, sl, live)
+        if r is not None:
+            parts.append(f"{r:+.1f}R open")
+    else:
+        e, l = _pa_f(entry), _pa_f(live)
+        if e is not None and l is not None:
+            parts.append(f"Δ entry {fmt(abs(l - e), dec)}")
+    parts.append(f"🕒 {_pa_time()} UTC+7")
+    return " · ".join(parts)
+
+
+def _pa_ctx_line(symbol, snap):
+    ctx = " · ".join(html.escape(str(x)) for x in (snap.get("session"), snap.get("regime")) if x)
+    return _a_symbol(symbol) + (f" · {ctx}" if ctx else "")
+
+
+# ---------------------------------------------------------------- INSTANT ----------------------------------------
+def _instant_monitor_alert_text(symbol, snap, direction):
+    dec = _pa_dec(symbol)
+    buy = str(direction).upper() == "BUY"
+    conf = int(_pa_f(snap.get("confidence")) or 0)
+    now_mode = snap.get("mode") == "NOW"
+    tier = str(snap.get("signal_tier") or "").strip()
+    L = [f"{'🟢' if buy else '🔴'} <b>INSTANT SIGNAL · {'BUY' if buy else 'SELL'}</b>",
+         _pa_ctx_line(symbol, snap), _A_LINE,
+         _pa_ticket(snap.get("entry"), snap.get("sl"), snap.get("tp1"), snap.get("tp2"), dec,
+                    "Market" if now_mode else "Limit"),
+         _pa_risk_line(snap.get("entry"), snap.get("sl"), snap.get("tp1"), snap.get("tp2"), dec, snap.get("atr5")),
+         _A_LINE,
+         f"📊 Confidence <b>{conf}/100</b> {_a_bar(conf)}" + (f" · 🏅 Tier <b>{html.escape(tier)}</b>" if tier and tier != "WAIT" else ""),
+         f"🧭 H4 {_a_bias(snap.get('h4_bias'))} · H1 {_a_bias(snap.get('h1_bias'))}"]
+    m5, m1 = _pa_struct(snap.get("m5_event")), _pa_struct(snap.get("m1_event"))
+    if m5 or m1:
+        L.append("🔬 Structure " + " · ".join(x for x in ((f"M5 {html.escape(m5)}" if m5 else ""), (f"M1 {html.escape(m1)}" if m1 else "")) if x))
+    if snap.get("plan_labels"):
+        L.append(f"🧱 Zone {html.escape(' + '.join(str(x) for x in snap['plan_labels']))}")
+    L += [_pa_trend_flag(direction, snap.get("h4_bias"), snap.get("h1_bias")), _A_LINE,
+          ("⚡ Execution: MARKET at current price" if now_mode else
+           "⏳ Execution: LIMIT at Entry · let price come to you, do not chase"),
+          "🛡️ Plan: at TP1 take partial profit and move SL to Entry · never widen the stop",
+          _pa_live_line(symbol, direction, snap.get("entry"), snap.get("sl"), snap.get("live"), dec),
+          "👀 Tracking: 🎯 TP · 🛑 SL · ❌ Cancel",
+          "<i>⚠️ Not financial advice · verify spread and news before entering</i>"]
+    return "\n".join(x for x in L if x)
+
+
+def _instant_monitor_setup_text(symbol, snap, direction):
+    dec = _pa_dec(symbol)
+    buy = str(direction).upper() == "BUY"
+    L = [f"🟡 <b>INSTANT SETUP · {'BUY' if buy else 'SELL'} · WATCHLIST</b>",
+         _pa_ctx_line(symbol, snap), _A_LINE]
+    if snap.get("plan_labels"):
+        L.append(f"🧱 Zone {html.escape(' + '.join(str(x) for x in snap['plan_labels']))}")
+    L += [_pa_ticket(snap.get("entry"), snap.get("sl"), snap.get("tp1"), snap.get("tp2"), dec, "Limit"),
+          _pa_risk_line(snap.get("entry"), snap.get("sl"), snap.get("tp1"), snap.get("tp2"), dec, snap.get("atr5")),
+          _A_LINE,
+          "⏳ <b>Pending, NOT an entry signal.</b> Wait for an M1/M5 close that confirms (MSS / rejection).",
+          "ចាំ Confirmation មុនចូល · កុំប្រញាប់",
+          _pa_live_line(symbol, direction, snap.get("entry"), snap.get("sl"), snap.get("live"), dec)]
+    return "\n".join(x for x in L if x)
+
+
+def _pa_entry_block(symbol, direction, entry, sl, tp1, live, dec, title, tail_en, tail_kh):
+    L = [f"{title} · {_a_side(direction)}", _a_symbol(symbol), _A_LINE,
+         _pa_ticket(entry, sl, tp1, None, dec), _A_LINE, tail_en, tail_kh,
+         _pa_live_line(symbol, direction, entry, sl, live, dec)]
+    return "\n".join(x for x in L if x)
+
+
+def _instant_best_entry_text(symbol, direction, old, live):
+    return _pa_entry_block(symbol, direction, old.get("entry"), old.get("sl"), old.get("tp1"), live, _pa_dec(symbol),
+                           "🎯 <b>INSTANT · PRICE AT ENTRY</b>",
+                           "⚠️ Confirm on M1/M5 and check spread before entering",
+                           "ពិនិត្យ Spread និង Confirmation មុនចូល")
+
+
+def _instant_approach_text(symbol, direction, entry, sl, tp1, live, at_entry):
+    return _pa_entry_block(symbol, direction, entry, sl, tp1, live, _pa_dec(symbol),
+                           "🎯 <b>INSTANT · PRICE AT ENTRY</b>" if at_entry else "👀 <b>INSTANT · APPROACHING ENTRY</b>",
+                           ("⚡ Price is at Entry · wait for M1/M5 confirmation before entering" if at_entry else
+                            "⚡ Price is near Entry · prepare, wait for M1/M5 confirmation, do not chase"),
+                           "រង់ចាំ Confirm (M1/M5) មុនចូល")
+    # tracking line is implicit: TP · SL · Cut · Cancel alerts follow
+
+
+_PA_EVENT = {
+    "TP1": ("🎯", "TARGET 1 HIT", "✅ Trade remains valid · take partial profit · move SL to Entry · trail toward TP2", 1),
+    "TP2": ("🏆", "TARGET 2 HIT · TRADE COMPLETE", "✅ Signal closed · bank the result", 2),
+    "BE": ("🟰", "BACK AT BREAK-EVEN", "🛡️ TP1 was already reached · capital protected · manage the remainder", 0),
+    "SL": ("🛑", "STOP LOSS HIT", "📉 Signal closed · review before any re-entry · wait for a new setup", -1),
+    "CUT": ("✂️", "EARLY EXIT · SETUP DETERIORATED", "⚠️ Consider closing or reducing risk", None),
+    "CANCEL": ("❌", "SETUP CANCELLED", "🚫 Do NOT use the old entry · wait for a fresh setup", None),
+    "REVERSAL": ("🔄", "MARKET REVERSAL", "⚠️ Re-assess direction before acting", None),
+}
+
+
+def _pa_outcome_line(kind, entry, sl, tp1, tp2):
+    code = _PA_EVENT.get(kind, (0, 0, 0, None))[3]
+    if code is None:
+        return ""
+    if code == 1:
+        r = _pa_rr(entry, sl, tp1)
+        return f"📈 Result: <b>+{r:.1f}R</b> (TP1)" if r else ""
+    if code == 2:
+        r = _pa_rr(entry, sl, tp2)
+        return f"🏆 Result: <b>+{r:.1f}R</b> (TP2)" if r else ""
+    if code == 0:
+        return "🟰 Result: <b>0.0R</b> (protected)"
+    return "📉 Result: <b>-1.0R</b>"
+
+
+def _instant_monitor_event_text(symbol, event, direction, old, live, reason=""):
+    dec = _pa_dec(symbol)
+    icon, title, tail, _c = _PA_EVENT.get(event, ("🔔", str(event), "", None))
+    kh = (_INSTANT_EVENT_STYLE.get(event) or ("", "", ""))[2]
+    prev = old.get("direction") or direction
+    L = [f"{icon} <b>INSTANT · {title}</b>", f"{_a_symbol(symbol)} · {_a_side(prev)}", _A_LINE,
+         _pa_ticket(old.get("entry"), old.get("sl"), old.get("tp1"), old.get("tp2"), dec)]
+    if event == "REVERSAL":
+        L.append(f"🧭 New bias: {_a_side(direction)}")
+    if reason:
+        L.append(f"📝 Reason: {_a_reason(reason)}")
+    L += [_pa_outcome_line(event, old.get("entry"), old.get("sl"), old.get("tp1"), old.get("tp2")), _A_LINE, tail, kh,
+          _pa_live_line(symbol, prev, old.get("entry"), old.get("sl"), live, dec, show_r=True)]
+    return "\n".join(x for x in L if x)
+
+
+# ---------------------------------------------------------------- ANALYZE ----------------------------------------
+_PA_ANALYZE = {
+    "NEAR": ("👀", "APPROACHING ENTRY", "⏳ Wait for an M5/M15 structure confirmation before entering · do not chase",
+             "ចាំ Confirmation (M5/M15) មុនចូល · កុំដេញតាម"),
+    "ENTRY": ("🎯", "BEST ENTRY · STRUCTURE CONFIRMED", "✅ M5/M15 structure break agrees with the plan · check spread · TP / SL / Cut will be tracked",
+              "ពិនិត្យ Spread មុនចូល · នឹងជូនដំណឹង TP / SL / Cut"),
+    "TP1": ("🎯", "TARGET 1 HIT", "✅ Trade remains valid · take partial profit · protect the position", "Trade នៅបន្ត · ពិចារណាការពារប្រាក់ចំណេញ"),
+    "TP2": ("🏆", "TARGET 2 HIT · SETUP COMPLETE", "✅ Setup closed · bank the result", "Setup បានបិទ"),
+    "SL": ("🛑", "STOP LOSS HIT", "📉 Setup closed · wait for a new high-quality setup", "Setup បានបិទ · រង់ចាំឱកាសថ្មី"),
+    "BE": ("🟰", "BACK AT BREAK-EVEN", "🛡️ Price returned to Entry after TP1 · manage risk yourself", "ពិនិត្យការការពារហានិភ័យ"),
+    "CUT": ("✂️", "EARLY EXIT · SETUP DETERIORATED", "⚠️ Consider closing or reducing risk", "ពិចារណាចេញ ឬកាត់បន្ថយហានិភ័យ"),
+    "CANCEL": ("❌", "SETUP CANCELLED", "🚫 Do NOT use the old entry · wait for a new setup", "កុំប្រើ Entry ចាស់ · រង់ចាំ Setup ថ្មី"),
+}
+
+
+def _analyze_plan_text(symbol, kind, st, live, dec, reason=""):
+    icon, title, tail, kh = _PA_ANALYZE[kind]
+    d = st.get("direction")
+    L = [f"{icon} <b>ANALYZE · {title}</b>", f"{_a_symbol(symbol)} · {_a_side(d)}", _A_LINE,
+         _pa_ticket(st.get("entry"), st.get("sl"), st.get("tp1"), st.get("tp2"), dec),
+         _pa_risk_line(st.get("entry"), st.get("sl"), st.get("tp1"), st.get("tp2"), dec)]
+    outcome = _pa_outcome_line(kind if kind != "ENTRY" else "", st.get("entry"), st.get("sl"), st.get("tp1"), st.get("tp2"))
+    if outcome:
+        L.append(outcome)
+    if reason:
+        L.append(f"📝 Reason: {_a_reason(reason)}")
+    L += [_A_LINE, tail, kh,
+          _pa_live_line(symbol, d, st.get("entry"), st.get("sl"), live, dec, show_r=kind in ("ENTRY", "TP1", "TP2", "SL", "BE", "CUT"))]
+    return "\n".join(x for x in L if x)
+
+
+_PA_ZONE_TITLE = {"INSIDE": ("🎯", "PRICE INSIDE ZONE"), "APPROACH": ("👀", "APPROACHING ZONE"), "FOUND": ("🔎", "ZONE IDENTIFIED")}
+
+
+def _pa_zone_lines(symbol, stage, d, z, score, live, dec, note):
+    icon, title = _PA_ZONE_TITLE.get(stage, ("🔔", str(stage)))
+    sc = int(_pa_f(score) or 0)
+    low, high = _pa_f(z.get("low")), _pa_f(z.get("high"))
+    rows = []
+    if low is not None and high is not None:
+        rows.append(f"ZONE  {fmt(low, dec)} - {fmt(high, dec)}")
+        rows.append(f"SIZE  {fmt(abs(high - low), dec)}")
+    if stage != "INSIDE":
+        rows.append(f"DIST  {fmt(abs(_pa_f(z.get('signed')) or 0.0), dec)}  ({float(_pa_f(z.get('dist_atr')) or 0.0):.1f} ATR)")
+    pro = (z.get("pros") or [""])[0]
+    L = [f"{icon} <b>ANALYZE · {title}</b>", f"{_a_symbol(symbol)} · {_a_side(d)}", _A_LINE,
+         f"📦 {html.escape(str(z.get('tf', '')))} {html.escape(str(z.get('model', 'zone')))} · "
+         f"Grade <b>{html.escape(str(z.get('grade', '')))}</b> · Score <b>{sc}/100</b> {_a_bar(sc)}"]
+    if rows:
+        L.append("<pre>" + "\n".join(rows) + "</pre>")
+    if pro:
+        L.append(f"📝 {html.escape(str(pro))[:90]}")
+    L += [_A_LINE, note, f"💰 Live {_a_px(live, dec)} · 🕒 {_pa_time()} UTC+7",
+          "<i>⚠️ Zone alert, not an entry signal · wait for confirmation</i>"]
+    return L
+
+
+BUILD_VERSION = "V29.8 PRO ALERTS · " + BUILD_VERSION
+BUILD_LOG = [("V29.8", "Professional Instant + Analyze alert design: trade ticket with R multiples, risk/ATR/R:R line, HTF alignment flag, structure + zone context, execution/management plan, result in R on TP/SL events, live line with open R and UTC+7 time; zone alerts with size/distance/score bar. Text only, no logic changes")] + BUILD_LOG
+
+
+
+# =============================================================================
+# V29.9 · SIGNAL QUALITY GATE — INSTANT + ANALYZE  (ICT · SMC · CRT · price-action confluence)
+#   A second, independent check that runs AFTER the existing engines and can only REMOVE or ANNOTATE a signal.
+#   It never creates a signal, never moves Entry/SL/TP and never touches an open trade.
+#   SIGNAL_GATE = STRICT (default) | ADVISORY (score + warnings shown, nothing blocked) | OFF
+#   Instant : fresh BUY/SELL signals only. A vetoed signal is downgraded to WAIT (silent, same as "no signal").
+#             Hard fails: bad R:R · stop inside noise / too wide (MICRO lane) · opposing M5 structure break ·
+#             counter-trend vs H4+H1 without an aligned M5 break and confidence >= 75 · market-chasing an EXHAUSTION move ·
+#             negative expected value.
+#   Analyze : NEW plans only (an existing plan keeps its TP/SL/CUT/CANCEL lifecycle). Hard fails: counter-trend vs H4+H1
+#             without sweep + structure shift · entry in the wrong half of the range (BUY premium / SELL discount) without a
+#             sweep · R:R < 1.0 · quality score below ANALYZE_GATE_MIN_SCORE (default 40).
+#   Every Instant signal and every Analyze NEAR/ENTRY alert now shows a Quality score, its passes and its warnings.
+#   Admin command: /gate  (mode, pass/veto counters, last vetoes with reasons).
+#   The thresholds are conservative defaults chosen without a back-test: watch /gate for a week, then tune with env vars.
+# =============================================================================
+SIGNAL_GATE = (os.environ.get("SIGNAL_GATE") or "STRICT").strip().upper()
+if SIGNAL_GATE not in ("STRICT", "ADVISORY", "OFF"):
+    SIGNAL_GATE = "STRICT"
+INSTANT_GATE_MIN_RR = float(os.environ.get("INSTANT_GATE_MIN_RR") or 1.0)
+INSTANT_GATE_MIN_SCORE = int(os.environ.get("INSTANT_GATE_MIN_SCORE") or 0)          # 0 = hard fails only
+INSTANT_GATE_MIN_RISK_ATR = float(os.environ.get("INSTANT_GATE_MIN_RISK_ATR") or 0.35)
+INSTANT_GATE_MAX_RISK_ATR = float(os.environ.get("INSTANT_GATE_MAX_RISK_ATR") or 5.0)
+INSTANT_GATE_COUNTER_CONF = int(os.environ.get("INSTANT_GATE_COUNTER_CONF") or 75)
+ANALYZE_GATE_MIN_SCORE = int(os.environ.get("ANALYZE_GATE_MIN_SCORE") or 40)
+ANALYZE_GATE_MIN_RR = float(os.environ.get("ANALYZE_GATE_MIN_RR") or 1.0)
+
+_PG_LOCK = threading.Lock()
+_PG_STATS = {"pass": 0, "veto": 0, "recent": []}
+_PG_LAST = {}                                      # symbol -> last Analyze evaluation (shown in NEAR / ENTRY alerts)
+
+
+def _pg_grade(score):
+    return "A" if score >= 80 else "B" if score >= 65 else "C" if score >= 50 else "D"
+
+
+def _pg_note(source, symbol, side, hard):
+    with _PG_LOCK:
+        _PG_STATS["veto" if hard else "pass"] += 1
+        if hard:
+            _PG_STATS["recent"].append((time.time(), source, symbol, side, list(hard)[:3]))
+            del _PG_STATS["recent"][:-12]
+    if hard:
+        _v273_log_once(("pg", source, symbol, side, tuple(hard)[:1]),
+                       f"V29.9 gate VETO {source} {symbol} {side}: " + " | ".join(hard[:3]), 120)
+
+
+def _pg_brk(event, side):
+    e = str(event or "").upper()
+    return e.startswith(("MSS", "BOS", "CHOCH")) and e.endswith("BULLISH" if side == "BULL" else "BEARISH")
+
+
+def _pg_instant_eval(symbol, snap, kind, lane=None):
+    buy = str(kind).upper() == "BUY"
+    want, opp = ("BULL", "BEAR") if buy else ("BEAR", "BULL")
+    entry, sl, tp1 = _pa_f(snap.get("entry")), _pa_f(snap.get("sl")), _pa_f(snap.get("tp1"))
+    risk, rr1 = _pa_risk(entry, sl), _pa_rr(entry, sl, tp1)
+    atr, conf = _pa_f(snap.get("atr5")), (_pa_f(snap.get("confidence")) or 0.0)
+    h4, h1 = str(snap.get("h4_bias") or "").upper(), str(snap.get("h1_bias") or "").upper()
+    a4, a1, o4, o1 = want in h4, want in h1, opp in h4, opp in h1
+    m5_with, m5_against = _pg_brk(snap.get("m5_event"), want), _pg_brk(snap.get("m5_event"), opp)
+    m1_with = _pg_brk(snap.get("m1_event"), want)
+    regime = str(snap.get("regime") or "").upper()
+    hard, soft, ok = [], [], []
+    # ---- hard fails
+    if not risk:
+        hard.append("Invalid stop distance")
+    if rr1 is not None and rr1 < INSTANT_GATE_MIN_RR:
+        hard.append(f"R:R 1:{rr1:.1f} is below 1:{INSTANT_GATE_MIN_RR:g}")
+    if lane != "MACRO" and atr and risk:
+        x = risk / atr
+        if x < INSTANT_GATE_MIN_RISK_ATR:
+            hard.append(f"Stop inside market noise ({x:.2f} ATR)")
+        elif x > INSTANT_GATE_MAX_RISK_ATR:
+            hard.append(f"Stop too wide for a scalp ({x:.1f} ATR)")
+    if m5_against:
+        hard.append("Opposing M5 structure break")
+    if o4 and o1 and not (m5_with and conf >= INSTANT_GATE_COUNTER_CONF):
+        hard.append(f"Counter-trend vs H4 + H1 without an aligned M5 break and confidence >= {INSTANT_GATE_COUNTER_CONF}")
+    if regime == "EXHAUSTION" and snap.get("mode") == "NOW":
+        hard.append("Exhausted move: do not chase at market")
+    ev = _pa_f(snap.get("ev"))
+    if ev is not None and ev < 0:
+        hard.append("Negative expected value")
+    # ---- quality score (0-100)
+    score = min(30.0, conf * 0.30)
+    if a4 and a1:
+        score += 25; ok.append("H4 + H1 aligned")
+    elif a4 or a1:
+        score += 15; ok.append("One higher timeframe aligned")
+    elif o4 and o1:
+        soft.append("Against H4 + H1")
+    else:
+        score += 8
+    if m5_with:
+        score += 15; ok.append("M5 structure break")
+    if m1_with:
+        score += 5; ok.append("M1 structure break")
+    if rr1 is not None:
+        score += 15 if rr1 >= 2 else 12 if rr1 >= 1.5 else 8 if rr1 >= 1.2 else 4
+        if rr1 >= 1.5:
+            ok.append(f"R:R 1:{rr1:.1f}")
+    if regime in ("TREND", "PULLBACK"):
+        score += 5; ok.append(regime.title())
+    elif regime in ("EXHAUSTION", "REVERSAL"):
+        soft.append(regime.title() + " regime")
+    score = int(max(0, min(100, round(score))))
+    if INSTANT_GATE_MIN_SCORE and score < INSTANT_GATE_MIN_SCORE:
+        hard.append(f"Quality {score}/100 below {INSTANT_GATE_MIN_SCORE}")
+    return {"veto": bool(hard), "hard": hard, "soft": soft, "ok": ok, "score": score, "grade": _pg_grade(score)}
+
+
+def _pg_gate_lines(g):
+    if not g:
+        return []
+    out = [f"🏅 Quality <b>{int(g['score'])}/100</b> · Grade <b>{g['grade']}</b> {_a_bar(g['score'])}"]
+    if g.get("ok"):
+        out.append("✔ " + html.escape(" · ".join(g["ok"][:4])))
+    flags = list(g.get("hard") or []) + list(g.get("soft") or [])
+    if flags:
+        out.append(("⚠️ Gate flags: " if g.get("veto") else "⚠️ ") + html.escape(" · ".join(flags[:3])))
+    return out
+
+
+_PG_PREV_INSTANT_PROCESS = _instant_monitor_process
+
+
+def _instant_monitor_process(chat_id, symbol, result, lane=None):
+    try:
+        if SIGNAL_GATE != "OFF" and isinstance(result, dict) and result.get("kind") in ("BUY", "SELL"):
+            snap = dict(result.get("monitor") or {})
+            g = _pg_instant_eval(symbol, snap, result["kind"], lane)
+            snap["gate"] = g
+            _pg_note("INSTANT", symbol, result["kind"], g["hard"] if SIGNAL_GATE == "STRICT" else [])
+            if SIGNAL_GATE == "STRICT" and g["veto"]:
+                result = dict(result, kind="WAIT", monitor=dict(snap, kind="WAIT"))
+            else:
+                result = dict(result, monitor=snap)
+    except Exception as exc:
+        traceback.print_exc()
+        print("V29.9 instant gate (fail-open):", type(exc).__name__, exc)
+    return _PG_PREV_INSTANT_PROCESS(chat_id, symbol, result, lane)
+
+
+_PG_PREV_INSTANT_TEXT = _instant_monitor_alert_text
+
+
+def _instant_monitor_alert_text(symbol, snap, direction):
+    text = _PG_PREV_INSTANT_TEXT(symbol, snap, direction)
+    extra = _pg_gate_lines((snap or {}).get("gate"))
+    if not extra:
+        return text
+    lines = text.split("\n")
+    at = next((i for i, l in enumerate(lines) if l.startswith("📊 Confidence")), None)
+    if at is None:
+        return text
+    return "\n".join(lines[:at + 1] + extra + lines[at + 1:])
+
+
+# ---------------------------------------------------------------- ANALYZE ----------------------------------------
+def _pg_analyze_eval(a, plan):
+    d = str(plan.get("dir") or "").upper()
+    buy = d == "BUY"
+    want, opp = ("BULL", "BEAR") if buy else ("BEAR", "BULL")
+    frames = a.get("frame_context") or {}
+    v102 = a.get("v102") or {}
+    crt = a.get("crt_analyze") or {}
+    entry, sl = _pa_f(plan.get("entry")), _pa_f(plan.get("sl"))
+    tps = [x for x in (plan.get("tps") or []) if _pa_f(x) is not None]
+    rr1 = _pa_rr(entry, sl, tps[0]) if tps else None
+
+    def bias(tf):
+        return _v102_bias_value(frames.get(tf)) if frames.get(tf) else "NEUTRAL"
+    b4, b1 = bias("H4"), bias("H1")
+    a4, a1, o4, o1 = want in b4, want in b1, opp in b4, opp in b1
+    wanted_sweep = "SELL-SIDE LIQUIDITY SWEPT" if buy else "BUY-SIDE LIQUIDITY SWEPT"
+    sweep = bool(crt.get("confirmed") and crt.get("direction") == d) or any(
+        str((frames.get(tf) or {}).get("sweep") or "").upper() == wanted_sweep for tf in ("M5", "M15", "M30", "H1"))
+    shift = bool(crt.get("confirmed") and crt.get("direction") == d) or any(
+        _pg_brk((frames.get(tf) or {}).get("event"), want) for tf in ("M5", "M15"))
+    disp = any(want[:4] in str((frames.get(tf) or {}).get("displacement") or "").upper() for tf in ("M5", "M15"))
+    eq = _pa_f(a.get("eq"))
+    loc = None
+    if entry is not None and eq is not None:
+        loc = "DISCOUNT" if entry < eq else "PREMIUM" if entry > eq else "EQUILIBRIUM"
+    cons, agr = str(v102.get("mtf_consensus") or ""), int(_pa_f(v102.get("mtf_agreement")) or 0)
+    hard, soft, ok = [], [], []
+    score = 0
+    if a4 and a1:
+        score += 20; ok.append("H4 + H1 aligned")
+    elif a4 or a1:
+        score += 14; ok.append("One HTF aligned")
+    elif o4 and o1:
+        soft.append("Against H4 + H1")
+    else:
+        score += 8
+    if want in cons and agr >= 60:
+        score += 10; ok.append(f"MTF {agr}% agree")
+    elif want in cons:
+        score += 5
+    elif opp in cons and agr >= 60:
+        soft.append(f"MTF {agr}% opposite")
+    if sweep:
+        score += 20; ok.append("Liquidity sweep")
+    if shift:
+        score += 20; ok.append("Structure shift")
+    if disp:
+        score += 10; ok.append("Displacement")
+    if loc:
+        good = (loc == "DISCOUNT") if buy else (loc == "PREMIUM")
+        if good:
+            score += 10; ok.append(("Discount" if buy else "Premium") + " entry")
+        elif loc == "EQUILIBRIUM":
+            score += 5
+        else:
+            soft.append(("Premium" if buy else "Discount") + " entry")
+    if rr1 is not None:
+        score += 5 if rr1 >= 1.5 else 3 if rr1 >= 1.2 else 0
+        if rr1 >= 1.5:
+            ok.append(f"R:R 1:{rr1:.1f}")
+    gr = str(plan.get("grade") or "").upper()
+    score += 5 if gr.startswith("A") else 3 if gr.startswith("B") else 0
+    score = int(max(0, min(100, score)))
+    if o4 and o1 and not (sweep and shift):
+        hard.append("Counter-trend vs H4 + H1 without sweep and structure shift")
+    if loc and not sweep and ((buy and loc == "PREMIUM") or (not buy and loc == "DISCOUNT")):
+        hard.append(("Buying in premium" if buy else "Selling in discount") + " without a liquidity sweep")
+    if rr1 is not None and rr1 < ANALYZE_GATE_MIN_RR:
+        hard.append(f"R:R 1:{rr1:.1f} is below 1:{ANALYZE_GATE_MIN_RR:g}")
+    if score < ANALYZE_GATE_MIN_SCORE:
+        hard.append(f"Quality {score}/100 below {ANALYZE_GATE_MIN_SCORE}")
+    return {"veto": bool(hard), "hard": hard, "soft": soft, "ok": ok, "score": score, "grade": _pg_grade(score)}
+
+
+_PG_PREV_ANALYZE_LIFECYCLE = _analyze_plan_lifecycle
+
+
+def _analyze_plan_lifecycle(chat_id, symbol, a):
+    try:
+        plan = a.get("trade_plan") if isinstance(a, dict) else None
+        if SIGNAL_GATE != "OFF" and plan:
+            g = _pg_analyze_eval(a, plan)
+            _PG_LAST[symbol] = dict(g, dir=plan.get("dir"), t=time.time())
+            with _pro_db() as con:
+                _analyze_plan_init(con)
+                row = con.execute("SELECT 1 FROM analyze_plan_state_v11 WHERE chat_id=? AND symbol=?",
+                                  (int(chat_id), str(symbol))).fetchone()
+            if not row:                                   # NEW plan only: an existing plan is never interrupted
+                _pg_note("ANALYZE", symbol, str(plan.get("dir")), g["hard"] if SIGNAL_GATE == "STRICT" else [])
+                if SIGNAL_GATE == "STRICT" and g["veto"]:
+                    return
+    except Exception as exc:
+        traceback.print_exc()
+        print("V29.9 analyze gate (fail-open):", symbol, type(exc).__name__, exc)
+    return _PG_PREV_ANALYZE_LIFECYCLE(chat_id, symbol, a)
+
+
+_PG_PREV_ANALYZE_TEXT = _analyze_plan_text
+
+
+def _analyze_plan_text(symbol, kind, st, live, dec, reason=""):
+    text = _PG_PREV_ANALYZE_TEXT(symbol, kind, st, live, dec, reason)
+    g = _PG_LAST.get(symbol)
+    if kind not in ("NEAR", "ENTRY") or not g or time.time() - g.get("t", 0) > 900 or g.get("dir") != (st or {}).get("direction"):
+        return text
+    extra = _pg_gate_lines(g)
+    lines = text.split("\n")
+    at = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith("💰 Live")), None)
+    if at is None:
+        return text
+    return "\n".join(lines[:at] + extra + lines[at:])
+
+
+# ---------------------------------------------------------------- /gate ------------------------------------------
+def _pg_status_text():
+    with _PG_LOCK:
+        p, v, rec = _PG_STATS["pass"], _PG_STATS["veto"], list(_PG_STATS["recent"])
+    tot = p + v
+    L = [f"🛡️ <b>Signal Quality Gate · {SIGNAL_GATE}</b>", _A_LINE,
+         f"✅ Passed {p} · 🚫 Vetoed {v}" + (f" ({v * 100 // tot}%)" if tot else ""),
+         f"⚙️ Instant: min R:R 1:{INSTANT_GATE_MIN_RR:g} · risk {INSTANT_GATE_MIN_RISK_ATR:g}-{INSTANT_GATE_MAX_RISK_ATR:g} ATR (MICRO) · "
+         f"counter-trend needs conf ≥ {INSTANT_GATE_COUNTER_CONF}",
+         f"⚙️ Analyze: min quality {ANALYZE_GATE_MIN_SCORE} · min R:R 1:{ANALYZE_GATE_MIN_RR:g} · new plans only"]
+    if rec:
+        L += [_A_LINE, "<b>Last vetoes</b>"]
+        for t, src, sym, side, why in reversed(rec[-6:]):
+            L.append(f"• {time.strftime('%H:%M', time.gmtime(t + 7 * 3600))} {src} {html.escape(str(sym))} {side}: {html.escape('; '.join(why)[:140])}")
+    L += [_A_LINE, "<i>Set SIGNAL_GATE=ADVISORY to show the score without blocking, or OFF to disable.</i>"]
+    return "\n".join(L)
+
+
+_PG_PREV_HANDLE_UPDATE = handle_update
+
+
+def handle_update(update):
+    try:
+        m = (update or {}).get("message") or {}
+        txt = (m.get("text") or "").strip()
+        if txt and txt.split()[0].lower().split("@", 1)[0] == "/gate":
+            chat_id = (m.get("chat") or {}).get("id")
+            user_id = (m.get("from") or {}).get("id")
+            if chat_id is not None:
+                if not is_admin(user_id if user_id is not None else chat_id):
+                    tg("sendMessage", chat_id=chat_id, message_thread_id=_msg_thread(m), text="🔒 Admin only.")
+                else:
+                    tg("sendMessage", chat_id=chat_id, message_thread_id=_msg_thread(m), text=_pg_status_text(),
+                       parse_mode="HTML")
+                return
+    except Exception as exc:
+        traceback.print_exc()
+        print("V29.9 /gate:", type(exc).__name__, exc)
+    return _PG_PREV_HANDLE_UPDATE(update)
+
+
+BUILD_VERSION = "V29.9 SIGNAL QUALITY GATE · " + BUILD_VERSION
+BUILD_LOG = [("V29.9", "Signal Quality Gate for Instant + Analyze (ICT/SMC/CRT/price-action confluence): conservative hard-fail veto on fresh signals / new plans only, Quality score + passes + flags in alerts, SIGNAL_GATE=STRICT|ADVISORY|OFF, /gate status. Fail-open; never creates signals, never moves levels, never touches open trades")] + BUILD_LOG
 
 
 # Start after all V29 wrappers have been defined.
