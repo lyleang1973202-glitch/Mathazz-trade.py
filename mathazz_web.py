@@ -1,19 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-MATHAZZ AI PRO · WEB DASHBOARD V30.5 (Visual rebuild)
+MATHAZZ AI PRO · WEB DASHBOARD V30.6 (Instant + Lily 4K)
 =======================================
 The existing bot file is NOT modified. This file:
   1. imports the bot module (MATHAZZ_AI_V*.py) as a library,
   2. starts a small web server (standard library only) on $PORT in a background thread,
   3. then calls the bot's own main() so Telegram keeps working exactly as before.
 
-Railway start command:   python mathazz_web_V30.5.py
+Railway start command:   python mathazz_web_V30.6.py
 Required variable:       WEB_PASSWORD   (login password for the website)
 Optional variables:      WEB_CORE_FILE  (bot filename; default = newest MATHAZZ_AI_V*.py next to this file)
                          WEB_CHAT_ID    (Telegram id Lily uses for memory/target; default = first ADMIN_IDS)
                          WEB_ONLY=1     (serve the website without starting Telegram polling; for testing)
 
-Website = Instant signal-only workspace; Analyze/Pro workspaces; Lily + TradingView layout follows V30.1.
+Website = two workspaces only: Instant signal dashboard and Lily + TradingView.
 """
 import os
 import re
@@ -595,7 +595,7 @@ def start_web():
 PAGE = r'''<!doctype html>
 <html lang="km"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>MATHAZZ AI PRO V30 · Multi-Engine Dashboard</title>
+<title>MATHAZZ AI PRO V30.6 · Instant + Lily TradingView</title>
 <style>
 :root{--bg:#0b0e14;--panel:#131722;--panel2:#1b2030;--line:#2a2e39;--tx:#d1d4dc;--mut:#8a8f9c;--up:#26a69a;--dn:#ef5350;--acc:#2962ff;--gold:#f0b90b}
 *{box-sizing:border-box}html,body{height:100%;margin:0}
@@ -681,7 +681,7 @@ textarea{flex:1;background:var(--panel2);border:1px solid var(--line);border-rad
  #stat{display:none}
 }
 
-/* V30.5: Instant is a signal-only workspace; Lily + TradingView restores V30.1 split layout. */
+/* V30.6: Instant is a signal-only workspace; Lily + TradingView restores V30.1 split layout. */
 body.instant-mode main{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:calc(100% - 94px)}
 body.instant-mode main>.col:first-child{display:none}
 body.instant-mode #mainright{grid-row:1;min-height:0}
@@ -705,7 +705,7 @@ body.lily-mode .tabs{padding:6px 8px;min-height:0}
  body.lily-mode #chat{min-height:420px}
 }
 
-/* V30.5 visual rebuild: clean terminal hierarchy, consistent spacing and responsive workspaces. */
+/* V30.6 visual rebuild: clean terminal hierarchy, consistent spacing and responsive workspaces. */
 :root{--bg:#080d16;--panel:#101927;--panel2:#172337;--line:#26364c;--tx:#e7edf6;--mut:#91a0b5;--up:#20c997;--dn:#ff647c;--acc:#3978f6;--gold:#f4c45e;--shadow:0 12px 32px rgba(0,0,0,.24)}
 html,body{min-height:100%;background:radial-gradient(ellipse at 50% -20%,#14243a 0%,#080d16 58%);}
 body{font-size:13px;letter-spacing:.01em}
@@ -783,10 +783,47 @@ body.lily-mode #msgs{min-height:0}
  #sigbody{padding:14px!important}.price{font-size:25px}
  .dashnav{overflow-x:auto}.dashbtn{flex:0 0 auto}
 }
+/* V30.6 · 4K-ready Instant workspace: scalable typography, wide canvas, crisp cards. */
+.metric-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:18px 0}
+.metric{min-width:0;padding:16px 18px;border:1px solid #2b405b;border-radius:12px;background:linear-gradient(145deg,#17283e,#101c2d);display:flex;flex-direction:column;gap:7px}
+.metric b{font-size:11px;letter-spacing:.09em;color:#91a7c2;font-weight:750}
+.metric span{font-size:clamp(15px,1vw,21px);font-weight:750;color:#edf4ff;overflow-wrap:anywhere}
+.statusline{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:8px 0 14px}
+.statusline .price{font-size:clamp(27px,2vw,42px);font-variant-numeric:tabular-nums}
+.subhead{margin-top:20px;color:#f0cc79;font-size:12px;font-weight:800;letter-spacing:.1em}
+.detailbox{margin-top:14px;padding:16px;border:1px solid #2b405b;border-radius:12px;background:#0d1929;white-space:pre-wrap;overflow-wrap:anywhere}
+body.instant-mode main{padding:clamp(12px,1.2vw,28px) clamp(16px,2vw,48px) clamp(16px,1.5vw,32px)}
+body.instant-mode #mainright{max-width:2400px}
+body.instant-mode #sigbody{max-width:2200px;padding:clamp(24px,2.2vw,56px) clamp(22px,3vw,72px);}
+body.instant-mode #sig{border-radius:18px;border-color:#344c6a;box-shadow:0 18px 55px rgba(0,0,0,.32)}
+.plan{grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:18px 0}
+.plan div{padding:clamp(12px,1vw,22px);border-radius:12px;font-size:clamp(15px,1vw,21px)}
+.plan b{font-size:clamp(10px,.65vw,13px)}
+ul.rs{font-size:clamp(13px,.78vw,17px);line-height:1.9}
+@media(min-width:2200px){
+ body{font-size:16px}
+ header{height:78px;padding-inline:42px}
+ .brand{font-size:19px}
+ .dashnav{height:72px;padding-inline:42px}
+ .dashbtn{font-size:15px;padding:12px 22px}
+ main{height:calc(100dvh - 150px)}
+ body.instant-mode main,body.lily-mode main{height:calc(100dvh - 150px)}
+ body.instant-mode #sigbody{max-width:2500px}
+ .metric-grid{gap:18px;margin:24px 0}
+ .metric{padding:22px 26px}
+}
+@media(min-width:3400px){
+ body{font-size:18px}
+ body.instant-mode #mainright{max-width:3000px}
+ body.instant-mode #sigbody{max-width:2800px}
+ .metric{padding:28px 32px}
+ .tabs{min-height:64px}
+}
+@media(max-width:900px){.metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.plan{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
 </style></head><body>
 <header>
- <div class="brand">MATHAZZ AI <small>V30.5 PRO</small></div>
+ <div class="brand">MATHAZZ AI <small>V30.6 PRO</small></div>
  <select id="sym"></select>
  <div class="tfs" id="tfs"></div>
  <div class="sp"></div>
@@ -794,8 +831,6 @@ body.lily-mode #msgs{min-height:0}
 </header>
 <nav class="dashnav" aria-label="Dashboards">
  <button class="dashbtn on" id="dashInstant">⚡ Instant</button>
- <button class="dashbtn" id="dashAnalyze">🔎 Analyze</button>
- <button class="dashbtn" id="dashPro">📊 Pro Trading View</button>
  <button class="dashbtn" id="dashLily">🌸 Lily + TradingView</button>
 </nav>
 <main>
@@ -863,9 +898,8 @@ function syncControls(){
 }
 function onViewChange(){
   saveView();syncControls();S.candles=[];S.off=0;S.plan=null;draw();
-  if(S.view!=='instant')loadCandles();
-  if(S.view!=='lily')loadSignal();
-  if(S.tab==='png'&&S.view!=='instant')loadPng();
+  if(S.view==='lily'){loadCandles();if(S.tab==='png')loadPng();}
+  else {S.meta=null;loadSignal();}
 }
 
 /* ---------- data ---------- */
@@ -1046,29 +1080,24 @@ function setTab(t){
 }
 $('#tabLive').onclick=()=>setTab('live');$('#tabPng').onclick=()=>setTab('png');
 function setMode(view){
-  if(!['instant','analyze','pro','lily'].includes(view))return;
+  if(!['instant','lily'].includes(view))return;
   S.view=view;
-  S.mode=view==='lily'?'pro':view;
-  const titles={instant:'⚡ INSTANT SIGNAL GENERATOR',analyze:'🔎 ANALYZE ENGINE',pro:'📊 PRO TRADING VIEW ENGINE'};
-  const title=$('#engineTitle');if(title)title.textContent=titles[view]||'';
+  S.mode='instant';
+  const title=$('#engineTitle');if(title)title.textContent='⚡ INSTANT SIGNAL GENERATOR';
   document.body.classList.toggle('lily-mode',view==='lily');
   document.body.classList.toggle('instant-mode',view==='instant');
-  [['instant','#dashInstant'],['analyze','#dashAnalyze'],['pro','#dashPro'],['lily','#dashLily']].forEach(([m,sel])=>$(sel).classList.toggle('on',m===view));
+  $('#dashInstant').classList.toggle('on',view==='instant');
+  $('#dashLily').classList.toggle('on',view==='lily');
   if(view==='lily'){
     setTab('png');
     $('#pngmsg').textContent='🌸 Lily + TradingView · '+S.symbol+' '+S.tf;
     loadCandles();
-  }else if(view==='instant'){
+  }else{
     S.candles=[];S.meta=null;S.plan=null;setTab('live');
     loadSignal();
-  }else{
-    if(view==='pro')setTab('png');else setTab('live');
-    loadCandles();loadSignal();
   }
 }
 $('#dashInstant').onclick=()=>setMode('instant');
-$('#dashAnalyze').onclick=()=>setMode('analyze');
-$('#dashPro').onclick=()=>setMode('pro');
 $('#dashLily').onclick=()=>setMode('lily');
 let pngUrl=null;
 async function loadPng(){
