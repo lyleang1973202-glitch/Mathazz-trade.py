@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-MATHAZZ AI PRO · WEB DASHBOARD (add-on)
+MATHAZZ AI PRO · WEB DASHBOARD V30.4 (Instant Signals + V30.1 Lily layout)
 =======================================
 The existing bot file is NOT modified. This file:
   1. imports the bot module (MATHAZZ_AI_V*.py) as a library,
@@ -13,7 +13,7 @@ Optional variables:      WEB_CORE_FILE  (bot filename; default = newest MATHAZZ_
                          WEB_CHAT_ID    (Telegram id Lily uses for memory/target; default = first ADMIN_IDS)
                          WEB_ONLY=1     (serve the website without starting Telegram polling; for testing)
 
-Website = live candlestick chart (Gold/BTC) + the bot's pro TradingView-style PNG + ICT signal/plan + Lily chat.
+Website = Instant signal-only workspace; Analyze/Pro workspaces; Lily + TradingView layout follows V30.1.
 """
 import os
 import re
@@ -150,8 +150,15 @@ _RENDER_LOCK = threading.Lock()                # matplotlib is not thread-safe
 
 
 def symbols_and_tfs():
-    syms = [s for s in getattr(core, "LYLI_ALLOWED_SYMBOLS", ("XAUUSD",)) if s in getattr(core, "SYMBOLS_MAP", {})] or ["XAUUSD"]
-    tfs = [t for t in ("M1", "M5", "M15", "H1", "H4") if t in getattr(core, "ALL_TFS", ("M1", "M5", "M15", "H1", "H4"))]
+    # Website selector is limited to instruments with a real Deriv symbol mapping.
+    deriv_map = getattr(core, "DERIV_SYMBOL_MAP", {}) or {}
+    preferred = ("XAUUSD", "BTCUSD", "EURUSD", "GBPUSD", "USDJPY", "ETHUSD")
+    syms = [s for s in preferred if s in deriv_map and s in getattr(core, "SYMBOLS_MAP", {})]
+    if not syms:
+        syms = [s for s in getattr(core, "LYLI_ALLOWED_SYMBOLS", ("XAUUSD",))
+                if s in getattr(core, "SYMBOLS_MAP", {})]
+    tfs = [t for t in ("M1", "M5", "M15", "H1", "H4")
+           if t in getattr(core, "ALL_TFS", ("M1", "M5", "M15", "H1", "H4"))]
     return list(syms), tfs
 
 
@@ -167,14 +174,37 @@ def _validate(symbol, tf):
 
 
 # ----------------------------------------------------------------------------- data (uses the bot's own functions)
+def _deriv_candle_row(symbol, tf):
+    """Fetch the chart's OHLC directly from the bot's Deriv candle client (no silent Yahoo/Twelve switch)."""
+    if symbol not in (getattr(core, "DERIV_SYMBOL_MAP", {}) or {}):
+        raise RuntimeError("No Deriv symbol mapping is configured for " + symbol)
+    candles, err = core._deriv_candles(symbol, tf)
+    if not candles or len(candles) < 2:
+        raise RuntimeError("Deriv candles unavailable: " + str(err or "insufficient history"))
+    tick = None
+    try:
+        tick = core._deriv_quote(symbol)
+    except Exception:
+        tick = None
+    price = float(tick["price"]) if isinstance(tick, dict) and tick.get("price") else float(candles[-1].close)
+    ts = getattr(candles[-1], "ts", None)
+    try:
+        epoch = core._lyli_time_seconds(ts)
+    except Exception:
+        epoch = None
+    age = max(0.0, time.time() - epoch) if epoch else None
+    tf_seconds = {"M1":60,"M5":300,"M15":900,"H1":3600,"H4":14400}.get(tf, 900)
+    fresh = "FRESH" if age is not None and age <= tf_seconds * 2 else "STALE"
+    return {"candles": candles, "price": price,
+            "source": "Deriv spot + Deriv candles" if tick else "Deriv candles (tick unavailable)",
+            "freshness": fresh, "age_seconds": age, "candle_time": str(ts)}
+
+
 def get_candles(symbol, tf, limit=300):
     def _load():
-        snap = core._lyli_live_snapshot(symbol, (tf,), force=False)
-        row = (snap or {}).get("rows", {}).get(tf)
-        if not snap or not snap.get("ok") or not row:
-            raise RuntimeError(str((snap or {}).get("error") or (snap or {}).get("failures") or "No market data"))
+        row = _deriv_candle_row(symbol, tf)
         out = []
-        for i, c in enumerate(row["candles"][-limit:]):
+        for c in row["candles"][-limit:]:
             try:
                 t = core._lyli_time_seconds(getattr(c, "ts", None))
             except Exception:
@@ -191,32 +221,215 @@ def get_analysis(symbol):
     return _SIGNAL.get(symbol, lambda: core.build_ict_analysis(symbol, force=False))
 
 
-def signal_view(symbol):
+def _plan_view(plan, direction=None):
+    """Normalize each native engine's plan without changing its decision."""
+    p = dict(plan or {}) if isinstance(plan, dict) else {}
+    tps = p.get("tps") if isinstance(p.get("tps"), (list, tuple)) else []
+    out = {
+        "direction": p.get("direction") or p.get("dir") or direction or "WAIT",
+        "entry": p.get("entry"),
+        "sl": p.get("sl"),
+        "tp1": p.get("tp1", tps[0] if len(tps) > 0 else None),
+        "tp2": p.get("tp2", tps[1] if len(tps) > 1 else None),
+        "tp3": p.get("tp3", tps[2] if len(tps) > 2 else None),
+        "rr": p.get("rr", (p.get("rrs") or [None])[0] if isinstance(p.get("rrs"), (list, tuple)) else None),
+        "zone": p.get("zone") or p.get("model"),
+        "timeframe": p.get("timeframe") or p.get("tf"),
+        "grade": p.get("grade"),
+    }
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def _market_source(symbol, tf="M5"):
+    try:
+        return getattr(core, "_LIVE_SRC", {}).get((symbol, tf)) or getattr(core, "_SRC", {}).get((symbol, tf)) or "Unknown"
+    except Exception:
+        return "Unknown"
+
+
+def _source_audit(symbol):
+    """Expose the actual last source used by each core timeframe; never imply a backup is Deriv."""
+    src_map = getattr(core, "_SRC", {}) or {}
+    audit = {tf: src_map.get((symbol, tf)) for tf in ("M1", "M5", "M15", "M30", "H1", "H2", "H4")
+             if src_map.get((symbol, tf))}
+    if not audit:
+        return {}, "NOT YET VERIFIED"
+    required = ("M1", "M5", "M15", "H1", "H4")
+    all_deriv = all(str(v).lower() == "deriv" for v in audit.values())
+    if all_deriv and all(tf in audit for tf in required):
+        return audit, "DERIV ONLY"
+    if all_deriv:
+        return audit, "DERIV · PARTIAL TIMEFRAMES"
+    return audit, "BACKUP / MIXED SOURCE"
+
+
+def get_instant_dashboard(symbol):
+    """Read the real Instant engine and its own cached monitor result."""
+    chat_id = web_chat_id()
+    old_ctx = getattr(core._TG_CTX, "v", None)
+    core._TG_CTX.v = {"chat_id": chat_id, "thread_id": None}
+    try:
+        settings = core.get_settings(chat_id) if hasattr(core, "get_settings") else {}
+        compact, _buttons = core.view_instant(symbol, settings, force=False)
+        key = core._instant_ckey(symbol, settings) if hasattr(core, "_instant_ckey") else None
+        cached = {}
+        lock = getattr(core, "_INSTANT_LOCK", None)
+        if lock:
+            with lock:
+                cached = dict(getattr(core, "_INSTANT_CACHE", {}).get(key) or {})
+        else:
+            cached = dict(getattr(core, "_INSTANT_CACHE", {}).get(key) or {})
+        ctx = getattr(core._INSTANT_CTX, "data", None) or {}
+        monitor = cached.get("monitor") or {}
+        frames = {}
+        for tf, candles in (ctx.get("frames") or {}).items():
+            if not candles:
+                continue
+            try:
+                structure = core.analyze_structure(candles)
+                frames[tf] = {
+                    "bias": core.get_trend_by_ema(candles),
+                    "structure": structure.get("event", "N/A"),
+                    "atr": core.calc_atr(candles),
+                    "last_close": float(candles[-1].close),
+                }
+            except Exception:
+                continue
+        plan = _plan_view({
+            "direction": monitor.get("direction"),
+            "entry": monitor.get("entry"), "sl": monitor.get("sl"),
+            "tp1": monitor.get("tp1"), "tp2": monitor.get("tp2"),
+        }, monitor.get("direction"))
+        detail = cached.get("details") or compact or ""
+        return _clean({
+            "mode": "instant", "symbol": symbol, "engine": "Instant",
+            "status": monitor.get("signal_tier") or monitor.get("mode") or monitor.get("kind") or "WAIT",
+            "direction": monitor.get("direction") or "WAIT",
+            "confidence": monitor.get("confidence"),
+            "price": monitor.get("live") or ctx.get("live"),
+            "source": _market_source(symbol, "M5"),
+            "source_audit": _source_audit(symbol)[0],
+            "data_integrity": _source_audit(symbol)[1],
+            "plan": plan,
+            "market": {
+                "h4_bias": monitor.get("h4_bias") or ctx.get("h4"),
+                "h1_bias": monitor.get("h1_bias") or ctx.get("h1"),
+                "m5_event": monitor.get("m5_event"),
+                "m1_event": monitor.get("m1_event"),
+                "session": monitor.get("session") or (ctx.get("sess") or {}).get("name"),
+                "regime": monitor.get("regime") or ctx.get("regime"),
+                "atr5": monitor.get("atr5") or ctx.get("atr5"),
+                "health_ok": ctx.get("health_ok"),
+                "flow": ctx.get("flow"),
+            },
+            "blockers": monitor.get("blockers") or [],
+            "frames": frames,
+            "detail": str(detail)[:12000],
+            "updated_at": cached.get("t") or time.time(),
+        })
+    finally:
+        if old_ctx is None:
+            try:
+                del core._TG_CTX.v
+            except AttributeError:
+                pass
+        else:
+            core._TG_CTX.v = old_ctx
+
+
+def get_analyze_dashboard(symbol):
+    """Expose the independent Analyze engine, including its CRT confirmation gate."""
+    a = core.build_analyze(symbol, force=False)
+    if not isinstance(a, dict):
+        return {"mode": "analyze", "symbol": symbol, "error": "Analyze engine returned no result"}
+    if a.get("error"):
+        return {"mode": "analyze", "symbol": symbol, "error": str(a.get("error"))}
+    now = a.get("now") if isinstance(a.get("now"), dict) else {}
+    trade = a.get("trade_plan") if isinstance(a.get("trade_plan"), dict) else {}
+    mode = str(now.get("mode") or now.get("side") or "WAIT").upper()
+    plan = _plan_view(trade, mode.replace("LIMIT ", ""))
+    zones = []
+    for side, arr in (("BUY", a.get("buys") or []), ("SELL", a.get("sells") or [])):
+        for z in arr[:5]:
+            if isinstance(z, dict):
+                zone_row = {k: z.get(k) for k in ("dir", "tf", "low", "high", "score", "model", "grade", "inside", "nearby") if z.get(k) is not None}
+                zone_row["side"] = side
+                zones.append(zone_row)
+    live = a.get("live_quote") if isinstance(a.get("live_quote"), dict) else {}
+    return _clean({
+        "mode": "analyze", "symbol": symbol, "engine": "Analyze",
+        "status": mode, "direction": plan.get("direction") or mode,
+        "price": a.get("live") or live.get("price"),
+        "source": a.get("price_source") or a.get("source") or _market_source(symbol, "M5"),
+        "source_audit": _source_audit(symbol)[0], "data_integrity": _source_audit(symbol)[1],
+        "bias": a.get("bias"), "regime": a.get("market_regime"),
+        "session": a.get("session"), "state": a.get("state"),
+        "plan": plan, "now": now,
+        "crt": a.get("crt_analyze") or {},
+        "intelligence": a.get("analyze_intelligence") or a.get("adaptive") or {},
+        "frame_context": a.get("frame_context") or {},
+        "zones": zones,
+        "avoid": a.get("avoid") or [],
+        "verdict": a.get("verdict"),
+        "updated_at": time.time(),
+    })
+
+
+def get_pro_dashboard(symbol):
+    """Native ICT PRO dashboard and its plan; charts use the same Deriv-backed core cache."""
     a = get_analysis(symbol)
     if not isinstance(a, dict):
-        return {"symbol": symbol, "error": "No analysis available"}
+        return {"mode": "pro", "symbol": symbol, "error": "ICT PRO engine returned no result"}
     if a.get("error"):
-        return {"symbol": symbol, "error": str(a.get("error"))}
-    plan = {k: v for k, v in (a.get("plan") or {}).items() if isinstance(v, (int, float, str, bool))}
-    scalars = {k: v for k, v in a.items()
-               if isinstance(v, (str, int, float, bool)) and len(str(v)) < 160 and k not in ("error",)}
-    reasons = a.get("reasons")
-    if isinstance(reasons, (list, tuple)):
-        reasons = [re.sub(r"<[^>]+>", "", str(x))[:200] for x in reasons[:10]]
-    else:
-        reasons = []
+        return {"mode": "pro", "symbol": symbol, "error": str(a.get("error"))}
+    plan = _plan_view(a.get("plan") or {}, (a.get("bias") or "WAIT"))
+    frames = {}
+    for tf, frame in (a.get("frames") or {}).items():
+        if isinstance(frame, dict):
+            frames[tf] = {k: frame.get(k) for k in ("bias", "event", "displacement", "atr") if frame.get(k) is not None}
+            liq = frame.get("liquidity") or {}
+            pdv = frame.get("pd") or {}
+            if liq:
+                frames[tf]["sweep"] = liq.get("sweep")
+            if pdv:
+                frames[tf]["premium_discount"] = pdv.get("zone")
     live = a.get("live_quote") if isinstance(a.get("live_quote"), dict) else {}
-    return _clean({"symbol": symbol, "status": a.get("status"), "plan": plan, "info": scalars,
-                   "reasons": reasons, "live": {"price": live.get("price"), "source": live.get("source")}})
+    reasons = a.get("reasons") if isinstance(a.get("reasons"), (list, tuple)) else []
+    return _clean({
+        "mode": "pro", "symbol": symbol, "engine": "ICT PRO",
+        "status": a.get("status"), "direction": plan.get("direction") or a.get("bias") or "WAIT",
+        "bias": a.get("bias"), "alignment": a.get("alignment"),
+        "score": a.get("score"), "price": live.get("price") or a.get("price"),
+        "source": live.get("source") or a.get("price_source") or _market_source(symbol, "M5"),
+        "source_audit": _source_audit(symbol)[0], "data_integrity": _source_audit(symbol)[1],
+        "plan": plan, "frames": frames,
+        "intelligence": a.get("ict_intelligence") or {},
+        "learning": a.get("ict_learning") or {},
+        "reasons": [re.sub(r"<[^>]+>", "", str(x))[:220] for x in reasons[:10]],
+        "updated_at": time.time(),
+    })
+
+
+_DASHBOARD = _TTL(5)
+
+
+def dashboard_view(mode, symbol):
+    mode = str(mode or "instant").lower()
+    if mode not in ("instant", "analyze", "pro"):
+        raise ValueError("Unsupported dashboard mode")
+    fn = {"instant": get_instant_dashboard, "analyze": get_analyze_dashboard,
+          "pro": get_pro_dashboard}[mode]
+    return _DASHBOARD.get((mode, symbol), lambda: fn(symbol))
+
+
+def signal_view(symbol):
+    return get_pro_dashboard(symbol)
 
 
 def render_png(symbol, tf):
     def _make():
         with _RENDER_LOCK:
-            snap = core._lyli_live_snapshot(symbol, (tf,), force=False)
-            row = (snap or {}).get("rows", {}).get(tf)
-            if not snap or not snap.get("ok") or not row:
-                raise RuntimeError(str((snap or {}).get("error") or "No candle data"))
+            row = _deriv_candle_row(symbol, tf)
             try:
                 a = get_analysis(symbol)
                 plan = (a.get("plan") or {}) if isinstance(a, dict) and not a.get("error") else {}
@@ -266,7 +479,7 @@ def lily_chat(message, symbol):
 
 # ----------------------------------------------------------------------------- HTTP
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MathazzWeb/1.0"
+    server_version = "MathazzWeb/3.0"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):          # keep Railway logs quiet
@@ -326,9 +539,10 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/candles":
                 s, tf = _validate(q.get("symbol"), q.get("tf"))
                 return self._json(200, get_candles(s, tf))
-            if u.path == "/api/signal":
+            if u.path in ("/api/dashboard", "/api/signal"):
                 s, _tf = _validate(q.get("symbol"), "M15")
-                return self._json(200, signal_view(s))
+                mode = q.get("mode") or ("pro" if u.path == "/api/signal" else "instant")
+                return self._json(200, dashboard_view(mode, s))
             if u.path == "/api/chart.png":
                 s, tf = _validate(q.get("symbol"), q.get("tf"))
                 return self._send(200, render_png(s, tf), "image/png")
@@ -381,7 +595,7 @@ def start_web():
 PAGE = r'''<!doctype html>
 <html lang="km"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>MATHAZZ AI PRO</title>
+<title>MATHAZZ AI PRO V30 · Multi-Engine Dashboard</title>
 <style>
 :root{--bg:#0b0e14;--panel:#131722;--panel2:#1b2030;--line:#2a2e39;--tx:#d1d4dc;--mut:#8a8f9c;--up:#26a69a;--dn:#ef5350;--acc:#2962ff;--gold:#f0b90b}
 *{box-sizing:border-box}html,body{height:100%;margin:0}
@@ -398,10 +612,24 @@ select{background:var(--panel2);border:1px solid var(--line);border-radius:6px;p
 .dot{width:9px;height:9px;border-radius:50%;background:#555;display:inline-block;margin-right:6px}
 .dot.ok{background:var(--up)}.dot.bad{background:var(--dn)}
 #stat{color:var(--mut);font-size:12px;white-space:nowrap}
-main{display:grid;grid-template-columns:minmax(0,1fr) 390px;height:calc(100% - 52px)}
+.dashnav{height:48px;display:flex;align-items:center;gap:8px;padding:6px 12px;background:#0d111a;border-bottom:1px solid var(--line);overflow-x:auto}
+.dashbtn{background:#151b28;border:1px solid #293247;color:#9ba5b7;padding:7px 15px;border-radius:8px;white-space:nowrap;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
+.dashbtn:hover{border-color:#52617d;color:#e4e9f2}
+.dashbtn.on{background:#20375c;border-color:#4777bd;color:#fff;box-shadow:inset 0 0 0 1px rgba(110,160,235,.12)}
+/* Each trading engine gets its own clean, full-width workspace.
+   Chart and engine output are stacked, not squeezed into competing columns. */
+main{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(300px,58%) minmax(220px,42%);height:calc(100% - 94px);min-height:0;gap:0}
+body:not(.lily-mode) main>.col:first-child{grid-row:1;min-height:0}
+body:not(.lily-mode) #mainright{grid-row:2;min-height:0}
+body:not(.lily-mode) #chat{display:none}
+body:not(.lily-mode) #sig{display:flex;flex:1;max-height:none;min-height:0;overflow:auto}
+body.lily-mode main{grid-template-columns:minmax(0,1fr) minmax(320px,430px);grid-template-rows:minmax(0,1fr)}
+body.lily-mode #sig{display:none}
+body.lily-mode #chat{display:flex;flex:1;min-height:0}
+body.lily-mode #mainright{grid-row:auto;min-height:0}
 .col{display:flex;flex-direction:column;min-height:0;min-width:0}
-.panel{background:var(--panel);border:1px solid var(--line);margin:6px;border-radius:8px;display:flex;flex-direction:column;min-height:0;min-width:0}
-.tabs{display:flex;gap:2px;padding:6px 8px;border-bottom:1px solid var(--line);align-items:center}
+.panel{background:var(--panel);border:1px solid var(--line);margin:8px;border-radius:10px;display:flex;flex-direction:column;min-height:0;min-width:0;box-shadow:0 8px 24px rgba(0,0,0,.12)}
+.tabs{display:flex;gap:2px;padding:8px 12px;border-bottom:1px solid var(--line);align-items:center;min-height:38px}\n#engineTitle{font-size:12px;letter-spacing:.08em;color:var(--tx)}
 .tab{background:none;border:0;color:var(--mut);padding:5px 12px;border-radius:6px;cursor:pointer}
 .tab.on{background:var(--panel2);color:var(--tx)}
 #legend{margin-left:auto;font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -410,7 +638,8 @@ main{display:grid;grid-template-columns:minmax(0,1fr) 390px;height:calc(100% - 5
 #pngbox{display:none;flex:1;overflow:auto;padding:8px;text-align:center}
 #pngbox img{max-width:100%;border-radius:6px}
 .muted{color:var(--mut)}
-#sig{flex:0 0 auto;max-height:46%;overflow:auto}
+#sig{flex:1;max-height:none;overflow:auto}
+#sigbody{padding:16px 16px 20px}
 .sec{padding:10px 12px}
 .price{font-size:26px;font-weight:700}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;background:var(--panel2);border:1px solid var(--line)}
@@ -437,22 +666,57 @@ textarea{flex:1;background:var(--panel2);border:1px solid var(--line);border-rad
 #login .err{color:var(--dn);min-height:20px;font-size:13px}
 @media(max-width:900px){
  body{overflow:auto}
- main{display:flex;flex-direction:column;height:auto}
+ main{display:flex;flex-direction:column;height:auto;min-height:calc(100% - 94px)}
+ .dashnav{height:auto;min-height:48px;flex-wrap:nowrap}
+ main{gap:0}
+ main>.col:first-child{min-height:0}
  .chartbox{min-height:340px;flex:none;height:52vh}
  #pngbox{min-height:340px;flex:none}
- #sig{max-height:none}
- #chat{min-height:420px}
+ #sig{max-height:none;min-height:300px;flex:none}
+ body.lily-mode main{display:flex;flex-direction:column}
+ body.lily-mode #chat{min-height:420px}
+ body.lily-mode #chat{min-height:420px}
  #msgs{max-height:55vh}
  #stat{display:none}
 }
+
+/* V30.4: Instant is a signal-only workspace; Lily + TradingView restores V30.1 split layout. */
+body.instant-mode main{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:calc(100% - 94px)}
+body.instant-mode main>.col:first-child{display:none}
+body.instant-mode #mainright{grid-row:1;min-height:0}
+body.instant-mode #sig{display:flex;flex:1;max-height:none;min-height:0;overflow:auto}
+body.instant-mode #chat{display:none}
+body.lily-mode main{display:grid;grid-template-columns:minmax(0,1fr) minmax(320px,430px);grid-template-rows:minmax(0,1fr);height:calc(100% - 94px);gap:0}
+body.lily-mode main>.col:first-child{display:flex;grid-row:auto;min-height:0}
+body.lily-mode #mainright{display:flex;grid-row:auto;min-height:0}
+body.lily-mode #sig{display:none}
+body.lily-mode #chat{display:flex;flex:1;min-height:0}
+body.lily-mode .panel{margin:6px;border-radius:8px;box-shadow:none}
+body.lily-mode .tabs{padding:6px 8px;min-height:0}
+@media(max-width:900px){
+ body.instant-mode main{display:flex;flex-direction:column;height:auto;min-height:calc(100% - 94px)}
+ body.instant-mode main>.col:first-child{display:none}
+ body.instant-mode #mainright{display:flex;min-height:calc(100vh - 150px)}
+ body.instant-mode #sig{min-height:300px;flex:1}
+ body.lily-mode main{display:flex;flex-direction:column;height:auto;min-height:calc(100% - 94px)}
+ body.lily-mode main>.col:first-child{display:flex}
+ body.lily-mode #mainright{display:flex}
+ body.lily-mode #chat{min-height:420px}
+}
 </style></head><body>
 <header>
- <div class="brand">MATHAZZ AI <small>PRO</small></div>
+ <div class="brand">MATHAZZ AI <small>V30.4 PRO</small></div>
  <select id="sym"></select>
  <div class="tfs" id="tfs"></div>
  <div class="sp"></div>
  <div id="stat"><span class="dot" id="dot"></span><span id="statt">…</span></div>
 </header>
+<nav class="dashnav" aria-label="Dashboards">
+ <button class="dashbtn on" id="dashInstant">⚡ Instant</button>
+ <button class="dashbtn" id="dashAnalyze">🔎 Analyze</button>
+ <button class="dashbtn" id="dashPro">📊 Pro Trading View</button>
+ <button class="dashbtn" id="dashLily">🌸 Lily + TradingView</button>
+</nav>
 <main>
  <div class="col">
   <div class="panel" style="flex:1">
@@ -465,8 +729,8 @@ textarea{flex:1;background:var(--panel2);border:1px solid var(--line);border-rad
    <div id="pngbox"><div class="muted" id="pngmsg">ចុចផ្ទាំងនេះដើម្បីផ្ទុក Chart</div><img id="png" alt=""></div>
   </div>
  </div>
- <div class="col">
-  <div class="panel" id="sig"><div class="sec" id="sigbody"><span class="muted">កំពុងវិភាគ…</span></div></div>
+ <div class="col" id="mainright">
+  <div class="panel" id="sig"><div class="tabs"><strong id="engineTitle">⚡ INSTANT ENGINE</strong><span class="muted" style="margin-left:auto;font-size:11px">SEPARATE ENGINE WORKSPACE</span></div><div class="sec" id="sigbody"><span class="muted">កំពុងទាញទិន្នន័យ Engine…</span></div></div>
   <div class="panel" id="chat">
    <div class="tabs"><span style="padding:5px 8px">🌸 កញ្ញាលីលី</span></div>
    <div id="msgs"><div class="m a">🌸 សួស្ដីលោកម្ចាស់! សួរខ្ញុំអំពីមាស ឬ BTC បាន ឬសុំឲ្យខ្ញុំគូស Chart។</div></div>
@@ -479,7 +743,7 @@ textarea{flex:1;background:var(--panel2);border:1px solid var(--line);border-rad
 <script>
 const $=s=>document.querySelector(s);
 let TOKEN=localStorage.getItem('mz_token')||'';
-const S={symbol:'XAUUSD',tf:'M15',candles:[],bars:120,off:0,hover:null,plan:null,tab:'live',ema20:[],ema50:[],meta:null,started:false};
+const S={symbol:'XAUUSD',tf:'M15',mode:'instant',view:'instant',candles:[],bars:120,off:0,hover:null,plan:null,tab:'live',ema20:[],ema50:[],meta:null,sig:null,started:false};
 try{const sv=JSON.parse(localStorage.getItem('mz_view')||'{}');if(sv.symbol)S.symbol=sv.symbol;if(sv.tf)S.tf=sv.tf}catch(e){}
 
 async function api(path,opt){
@@ -518,7 +782,9 @@ function syncControls(){
 }
 function onViewChange(){
   saveView();syncControls();S.candles=[];S.off=0;S.plan=null;draw();
-  loadCandles();loadSignal();if(S.tab==='png')loadPng();
+  if(S.view!=='instant')loadCandles();
+  if(S.view!=='lily')loadSignal();
+  if(S.tab==='png'&&S.view!=='instant')loadPng();
 }
 
 /* ---------- data ---------- */
@@ -540,40 +806,73 @@ async function loadCandles(){
 async function loadSignal(){
   if(busyS)return;busyS=true;
   try{
-    const r=await api('/api/signal?symbol='+S.symbol);const j=await r.json();
-    if(r.ok&&j.symbol===S.symbol){S.sig=j;S.plan=(j.plan&&Object.keys(j.plan).length)?j.plan:null;renderSignal();draw()}
+    const r=await api('/api/dashboard?mode='+encodeURIComponent(S.mode)+'&symbol='+encodeURIComponent(S.symbol));
+    const j=await r.json();
+    if(r.ok&&j.symbol===S.symbol&&j.mode===S.mode){S.sig=j;S.plan=(j.plan&&Object.keys(j.plan).length)?j.plan:null;renderSignal();draw()}
     else if(!r.ok){$('#sigbody').innerHTML='<span class="muted">'+esc(j.error||'Error')+'</span>'}
-  }catch(e){}
+  }catch(e){if(e.message!=='auth')$('#sigbody').innerHTML='<span class="muted">'+esc(String(e.message||e))+'</span>'}
   finally{busyS=false}
 }
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 function dec(p){return p>=100?2:p>=1?4:6}
 function fmt(p){return p==null?'-':Number(p).toFixed(dec(Math.abs(p)))}
+function metric(label,value,cls=''){return '<div class="metric"><b>'+esc(label)+'</b><span class="'+cls+'">'+esc(value==null||value===''?'-':value)+'</span></div>'}
+function planHtml(p){
+  if(!p||(!p.entry&&!p.sl&&!p.tp1&&!p.tp2))return '<div class="muted" style="margin:8px 0">មិនទាន់មាន Trade Plan ដែលបានបញ្ជាក់។</div>';
+  let h='<div class="plan">';
+  h+='<div style="grid-column:1/3"><b>DIRECTION</b><span class="'+(String(p.direction||'').includes('BUY')?'bull':String(p.direction||'').includes('SELL')?'bear':'warn')+'">'+esc(p.direction||'WAIT')+'</span></div>';
+  h+='<div class="e"><b>ENTRY</b>'+fmt(p.entry)+'</div><div class="s"><b>STOP LOSS</b>'+fmt(p.sl)+'</div>';
+  ['tp1','tp2','tp3'].forEach(k=>{if(p[k]!=null)h+='<div class="t"><b>'+k.toUpperCase()+'</b>'+fmt(p[k])+'</div>'});
+  if(p.rr!=null)h+='<div><b>R:R</b>'+esc(Array.isArray(p.rr)?p.rr.join(' / '):p.rr)+'</div>';
+  h+='</div>';return h;
+}
+function listHtml(title,items){
+  if(!Array.isArray(items)||!items.length)return '';
+  return '<div class="subhead">'+esc(title)+'</div><ul class="rs">'+items.slice(0,7).map(x=>'<li>'+esc(typeof x==='string'?x:JSON.stringify(x))+'</li>').join('')+'</ul>';
+}
 function renderSignal(){
-  const m=S.meta,sg=S.sig;let h='';
-  if(m&&m.symbol===S.symbol){
-    const last=S.candles.length?S.candles[S.candles.length-1]:null;
-    h+='<div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap"><span class="price">'+fmt(m.price)+'</span><span class="badge">'+esc(S.symbol)+' · '+esc(S.tf)+'</span>';
-    if(sg&&sg.status)h+='<span class="badge">'+esc(sg.status)+'</span>';
-    h+='</div>';
-    if(last)h+='<div class="muted" style="font-size:12px">Source: '+esc(m.source)+'</div>';
+  const sg=S.sig||{},m=S.meta;let h='';
+  const price=sg.price!=null?sg.price:(m&&m.symbol===S.symbol?m.price:null);
+  h+='<div class="statusline"><span class="price">'+fmt(price)+'</span><span class="badge">'+esc(S.symbol)+' · '+esc(S.tf)+'</span><span class="badge">'+esc(sg.engine||S.mode)+'</span></div>';
+  if(sg.error){h+='<div class="muted">'+esc(sg.error)+'</div>';$('#sigbody').innerHTML=h;return}
+  const direction=String(sg.direction||sg.status||'WAIT').toUpperCase();
+  const dirClass=direction.includes('BUY')||direction.includes('BULL')?'bull':direction.includes('SELL')||direction.includes('BEAR')?'bear':'warn';
+  h+='<div class="statusline"><b class="'+dirClass+'">'+esc(direction)+'</b><span class="badge">'+esc(sg.status||'WAIT')+'</span><span class="badge">Feed: '+esc(sg.source||'-')+'</span><span class="badge">'+esc(sg.data_integrity||'SOURCE UNKNOWN')+'</span></div>';
+  h+=planHtml(sg.plan||{});
+  if(S.mode==='instant'){
+    const x=sg.market||{};
+    h+='<div class="metric-grid">'+metric('CONFIDENCE',sg.confidence==null?'-':sg.confidence+'%')+
+      metric('H4 BIAS',x.h4_bias)+metric('H1 BIAS',x.h1_bias)+metric('MARKET REGIME',x.regime)+
+      metric('SESSION',x.session)+metric('M5 STRUCTURE',x.m5_event)+metric('M1 STRUCTURE',x.m1_event)+
+      metric('ATR M5',x.atr5==null?'-':fmt(x.atr5))+'</div>';
+    h+=listHtml('BLOCKERS / WAIT CONDITIONS',sg.blockers||[]);
+    if(x.flow)h+='<div class="detailbox">'+esc(typeof x.flow==='string'?x.flow:JSON.stringify(x.flow,null,2))+'</div>';
+  }else if(S.mode==='analyze'){
+    h+='<div class="metric-grid">'+metric('ANALYZE BIAS',sg.bias)+metric('REGIME',sg.regime)+
+      metric('SESSION',sg.session&&sg.session.name?sg.session.name:sg.session&&sg.session.quality?sg.session.quality:sg.session)+
+      metric('CRT CONFIRMATION',sg.crt&&sg.crt.status||'N/A')+'</div>';
+    if(sg.state)h+='<div class="detailbox">'+esc(Array.isArray(sg.state)?sg.state.join(' · '):JSON.stringify(sg.state))+'</div>';
+    if(sg.crt&&sg.crt.reason)h+=listHtml('CRT STATUS',[sg.crt.reason]);
+    if(sg.zones&&sg.zones.length)h+=listHtml('NEAREST ANALYZE ZONES',sg.zones.map(z=>(z.side||z.dir)+' '+(z.tf||'')+' '+fmt(z.low)+'–'+fmt(z.high)+' · score '+(z.score??'-')));
+    h+=listHtml('AVOID / RISK NOTES',sg.avoid||[]);
+    if(sg.now&&sg.now.why)h+=listHtml('ENGINE DECISION',[sg.now.why]);
+  }else{
+    h+='<div class="metric-grid">'+metric('ICT BIAS',sg.bias)+metric('MTF ALIGNMENT',sg.alignment)+
+      metric('ICT SCORE',sg.score==null?'-':sg.score)+metric('SOURCE',sg.source)+'</div>';
+    const fs=sg.frames||{},rows=Object.keys(fs).sort().map(tf=>tf+': '+(fs[tf].bias||'-')+' · '+(fs[tf].event||'-')+(fs[tf].sweep?' · '+fs[tf].sweep:''));
+    h+=listHtml('MULTI-TIMEFRAME ICT READ',rows);
+    h+=listHtml('ICT PRO REASONS',sg.reasons||[]);
   }
-  if(sg&&sg.error){h+='<div class="muted" style="margin-top:6px">'+esc(sg.error)+'</div>'}
-  else if(sg){
-    const p=sg.plan||{};
-    if(p.entry!=null||p.sl!=null){
-      h+='<div class="plan">';
-      if(p.direction)h+='<div style="grid-column:1/3"><b>Direction</b>'+esc(p.direction)+'</div>';
-      h+='<div class="e"><b>ENTRY</b>'+fmt(p.entry)+'</div><div class="s"><b>SL</b>'+fmt(p.sl)+'</div>';
-      ['tp1','tp2','tp3'].forEach(k=>{if(p[k]!=null)h+='<div class="t"><b>'+k.toUpperCase()+'</b>'+fmt(p[k])+'</div>'});
-      if(p.rr!=null)h+='<div><b>RR</b>'+esc(p.rr)+'</div>';
-      h+='</div>';
-    }else if(!sg.error){h+='<div class="muted" style="margin:8px 0">មិនទាន់មាន Plan ដែលបញ្ជាក់ — Bot កំពុងរង់ចាំ Confirmation។</div>'}
-    const info=sg.info||{},keys=Object.keys(info).filter(k=>['status','symbol','error'].indexOf(k)<0).slice(0,8);
-    if(keys.length){h+='<div style="font-size:12px;color:var(--mut);display:grid;grid-template-columns:auto 1fr;gap:2px 10px">';
-      keys.forEach(k=>{h+='<span>'+esc(k)+'</span><span style="color:var(--tx)">'+esc(info[k])+'</span>'});h+='</div>'}
-    if(sg.reasons&&sg.reasons.length){h+='<ul class="rs">'+sg.reasons.slice(0,6).map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul>'}
+  if(sg.frame_context&&S.mode==='analyze'){
+    const fc=sg.frame_context,rows=Object.keys(fc).sort().map(tf=>tf+': '+(fc[tf].bias||'-')+' · '+(fc[tf].event||'-')+' · '+(fc[tf].pd_zone||'-'));
+    h+=listHtml('TIMEFRAME CONTEXT',rows);
   }
+  if(sg.source_audit&&Object.keys(sg.source_audit).length){
+    const audit=Object.keys(sg.source_audit).sort().map(tf=>tf+': '+sg.source_audit[tf]);
+    h+=listHtml('DATA SOURCE BY TIMEFRAME',audit);
+  }
+  h+='<div class="muted" style="font-size:11px;margin-top:8px">Updated '+new Date((sg.updated_at||Date.now()/1000)*1000).toLocaleTimeString()+' · Engine output from the existing Python bot</div>';
+  if(sg.detail)h+='<details><summary class="muted" style="cursor:pointer;margin-top:8px">Full native Instant detail</summary><div class="detailbox">'+esc(sg.detail)+'</div></details>';
   $('#sigbody').innerHTML=h||'<span class="muted">កំពុងវិភាគ…</span>';
 }
 function ema(a,n){const k=2/(n+1),o=[];let e=null;for(let i=0;i<a.length;i++){e=e==null?a[i]:a[i]*k+e*(1-k);o.push(i<n-1?null:e)}return o}
@@ -665,6 +964,31 @@ function setTab(t){
   if(t==='png')loadPng();else draw();
 }
 $('#tabLive').onclick=()=>setTab('live');$('#tabPng').onclick=()=>setTab('png');
+function setMode(view){
+  if(!['instant','analyze','pro','lily'].includes(view))return;
+  S.view=view;
+  S.mode=view==='lily'?'pro':view;
+  const titles={instant:'⚡ INSTANT SIGNAL GENERATOR',analyze:'🔎 ANALYZE ENGINE',pro:'📊 PRO TRADING VIEW ENGINE'};
+  const title=$('#engineTitle');if(title)title.textContent=titles[view]||'';
+  document.body.classList.toggle('lily-mode',view==='lily');
+  document.body.classList.toggle('instant-mode',view==='instant');
+  [['instant','#dashInstant'],['analyze','#dashAnalyze'],['pro','#dashPro'],['lily','#dashLily']].forEach(([m,sel])=>$(sel).classList.toggle('on',m===view));
+  if(view==='lily'){
+    setTab('png');
+    $('#pngmsg').textContent='🌸 Lily + TradingView · '+S.symbol+' '+S.tf;
+    loadCandles();
+  }else if(view==='instant'){
+    S.candles=[];S.meta=null;S.plan=null;setTab('live');
+    loadSignal();
+  }else{
+    if(view==='pro')setTab('png');else setTab('live');
+    loadCandles();loadSignal();
+  }
+}
+$('#dashInstant').onclick=()=>setMode('instant');
+$('#dashAnalyze').onclick=()=>setMode('analyze');
+$('#dashPro').onclick=()=>setMode('pro');
+$('#dashLily').onclick=()=>setMode('lily');
 let pngUrl=null;
 async function loadPng(){
   $('#pngmsg').style.display='block';$('#pngmsg').textContent='🌸 កំពុងគូស Chart '+S.symbol+' '+S.tf+'…';$('#png').style.display='none';
@@ -688,7 +1012,7 @@ async function send(text){
     const j=await r.json();
     if(!r.ok)throw new Error(j.error||r.status);
     w.innerHTML=j.answer_html||'…';
-    if(j.chart){S.symbol=j.chart.symbol;S.tf=j.chart.tf;saveView();syncControls();S.candles=[];loadCandles();loadSignal();setTab('png')}
+    if(j.chart){S.symbol=j.chart.symbol;S.tf=j.chart.tf;saveView();syncControls();S.candles=[];if(S.view!=='instant')loadCandles();if(S.view!=='lily')loadSignal();setTab('png')}
   }catch(e){if(e.message!=='auth')w.textContent='⚠️ '+String(e.message||e)}
   finally{sending=false;$('#send').disabled=false;msgs.scrollTop=msgs.scrollHeight}
 }
@@ -700,8 +1024,12 @@ $('#q').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preven
 function loop(fn,ms){const run=()=>{if(!document.hidden&&TOKEN)fn();setTimeout(run,ms)};setTimeout(run,ms)}
 async function start(){
   if(S.started){onViewChange();return}S.started=true;
-  loadCandles();loadSignal();
-  loop(loadCandles,8000);loop(loadSignal,30000);
+  document.body.classList.toggle('instant-mode',S.view==='instant');
+  document.body.classList.toggle('lily-mode',S.view==='lily');
+  if(S.view!=='instant')loadCandles();
+  if(S.view!=='lily')loadSignal();
+  loop(()=>{if(S.view!=='instant')loadCandles()},8000);
+  loop(()=>{if(S.view!=='lily')loadSignal()},12000);
 }
 (async function(){
   try{const r=await fetch('/api/config');buildControls(await r.json())}catch(e){}
