@@ -27751,6 +27751,1596 @@ BUILD_LOG = [("V29.14", "Shared 6 s scan cadence (10 cycles/min) for Instant/Ana
               "paper-setup lifecycle monitor (zero requests per check); measured evaluation counter in /api_status")] + BUILD_LOG
 
 
+# =============================================================================
+# V29.15 · FIX: DERIV_CANDLES_SCANNERS HAD NO EFFECT + "WHY NO ALERT?" DIAGNOSTICS
+#   Bug found by reading the code: V28.2 forces _v28_deriv_blocked() = True for the scanzone/ict/ictpro workers, and
+#   _v29_deriv_wanted() checks that gate BEFORE DERIV_CANDLES_SCANNERS, so the flag could never enable Deriv for ICT / ICT PRO /
+#   BOOM. (My V29.14 notes said setting it would work - that was wrong until this fix.)
+#   Default is unchanged (Yahoo-only). With DERIV_CANDLES_SCANNERS=1 those workers now use Deriv candles (quota-limited, Yahoo fallback
+#   exactly as the other alert workers).
+#   /alertcheck now also reports the Master Engine side: decisions by outcome + top reasons (last 60 min), market-closed symbols,
+#   Instant evaluations measured in the last minute, Deriv quota/cooldown, lease owner - i.e. the usual reasons nothing alerted.
+# =============================================================================
+_V2915_PREV_BLOCKED = _v28_deriv_blocked
+
+
+def _v28_deriv_blocked():
+    if DERIV_CANDLES_SCANNERS and _v28_alert_ctx():
+        worker = str((getattr(_TG_CTX, "v", None) or {}).get("worker") or "").lower()
+        if worker in ("scanzone", "ict", "ictpro"):
+            return (not ALERT_USE_DERIV)
+    return _V2915_PREV_BLOCKED()
+
+
+def _v2915_why_text():
+    lines = ["🔎 <b>WHY NO ALERT? (Master side)</b>", "━━━━━━━━━━━━━━"]
+    try:
+        _mx_db_ready()
+        since = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat()
+        with _pro_db() as con:
+            cnt = con.execute("SELECT engine,CASE WHEN decision LIKE 'REJECT%' THEN 'REJECT' WHEN decision LIKE 'WAIT%' THEN 'WAIT' "
+                              "ELSE 'APPROVED' END,COUNT(*) FROM master_decisions WHERE ts>? GROUP BY 1,2", (since,)).fetchall()
+            top = con.execute("SELECT engine,reasons,COUNT(*) c FROM master_decisions WHERE ts>? AND decision NOT IN ('BUY','SELL') "
+                              "GROUP BY engine,reasons ORDER BY c DESC LIMIT 5", (since,)).fetchall()
+            opn = con.execute("SELECT COUNT(*) FROM master_setups WHERE closed_at IS NULL").fetchone()[0]
+        lines.append("Last 60 min: " + (" · ".join(f"{e} {k} {n}" for e, k, n in cnt) or "<b>no Master decisions logged</b> (engines not evaluating, or only silent WAIT)"))
+        for e, why, c in top:
+            lines.append(f"• {e} ×{c}: {html.escape(str(why)[:120])}")
+        lines.append(f"Open paper setups: {opn} (a same-engine open setup blocks a new one)")
+    except Exception as exc:
+        lines.append(f"Master log unreadable: {type(exc).__name__}")
+    closed = [s for s in (V9_SCAN_SYMBOLS or tuple(SYMBOLS_MAP)) if _v294_closed(s)]
+    lines.append("Market closed (no new setups): " + (", ".join(closed) or "none"))
+    q = DERIV_QUOTA.snapshot()
+    lines.append(f"Instant evaluations last 60 s: <b>{eval_cycles_last_minute()}</b> (expected ≈{60 / SCAN_CYCLE_S:.0f} per symbol if worker alive) · "
+                 f"Deriv quota {q['total']}/{q['hard']} cooldown {q['cooldown_s']}s")
+    try:
+        with _pro_db() as con:
+            row = con.execute("SELECT owner,heartbeat FROM worker_lease WHERE name='bot'").fetchone()
+        lines.append("Instance lease: " + (f"{html.escape(str(row[0]))} · heartbeat {int(time.time() - row[1])}s ago" if row else "none"))
+    except Exception:
+        pass
+    lines.append(f"ICT/ICT PRO/BOOM data: <b>{'Deriv (DERIV_CANDLES_SCANNERS=1)' if DERIV_CANDLES_SCANNERS else 'Yahoo only (default)'}</b>")
+    lines.append("<i>Analyze/ICT/ICT PRO/BOOM do not pass the Master Engine yet; Instant MICRO/MACRO do.</i>")
+    return "\n".join(lines)
+
+
+_V2915_PREV_ALERTCHECK = _v28_alertcheck_text
+
+
+def _v28_alertcheck_text(chat_id):
+    return _V2915_PREV_ALERTCHECK(chat_id) + "\n\n" + _v2915_why_text()
+
+
+_V2911_CMDS["/why"] = _v2915_why_text
+BUILD_VERSION = "V29.15 SCANNER-DERIV FIX · /why · " + BUILD_VERSION
+BUILD_LOG = [("V29.15", "DERIV_CANDLES_SCANNERS now actually enables Deriv for ICT/ICT PRO/BOOM workers (was blocked by V28.2 gate); "
+              "/alertcheck + /why show Master decisions, closed markets, evaluation count, quota, lease")] + BUILD_LOG
+
+
+# =============================================================================
+# V29.16 · ICT PRO = STRICT TRADE-READY SIGNAL ENGINE (approved option 1: replaces the old event feed)
+#   Old worker (ict-structure-alerts) sent an informational message for ANY BOS/MSS/sweep/displacement/price-in-zone: no entry, SL,
+#   TP or RR. New worker (same thread name, same topic "ictpro", same subscriptions) issues a signal ONLY when ALL are true:
+#     1 valid ICT zone (not pierced, price not through SL, SL beyond zone, zone not too wide)
+#     2 liquidity sweep (BSL/SSL)      3 displacement      4 confirmation (MSS/BOS, or M5 confirmation_status = CONFIRMED)
+#   + RR(TP1) >= ICTPRO_MIN_RR (never below 2.0) + valid entry/SL/TP geometry + score >= ICTPRO_MIN_SCORE
+#   + data: Deriv candles on M1/M5/M15/H1 and a fresh Deriv tick (else DATA UNAVAILABLE, no Yahoo fallback for this engine)
+#   + no high-impact news window + market open + no opposing valid candidate (conflict -> WAIT).
+#   Scan every ICTPRO_SCAN_INTERVAL_S (default 420 s = 7 min). Lifecycle is persisted and checked every ICTPRO_MONITOR_S (3 s) on the streamed
+#   Deriv tick (no candle polling): CONFIRMED -> NEAR ENTRY -> ENTRY -> TP1 -> TP2 -> TP3 / SL / CANCELLED / INVALIDATED. Each event is
+#   stored once (UNIQUE) and sent once per chat (UNIQUE claim), so restarts never repeat it. Old feed: ICTPRO_EVENT_FEED=1.
+#   Score is a setup-quality score, NOT a win rate; no win rate is shown.
+# =============================================================================
+ICTPRO_EVENT_FEED = (os.environ.get("ICTPRO_EVENT_FEED") or "0").strip().lower() in ("1", "true", "yes", "on")
+ICTPRO_USE_DERIV = (os.environ.get("ICTPRO_USE_DERIV") or "1").strip().lower() not in ("0", "false", "no", "off")
+ICTPRO_SCAN_INTERVAL_S = max(60, _v299_env_int("ICTPRO_SCAN_INTERVAL_S", 420))
+ICTPRO_MIN_RR = max(2.0, _v2910_envf("ICTPRO_MIN_RR", 2.0))
+ICTPRO_MIN_SCORE = _v2910_envf("ICTPRO_MIN_SCORE", 70.0)
+ICTPRO_TTL_MIN = max(30, _v299_env_int("ICTPRO_TTL_MIN", 360))
+ICTPRO_NEAR_ATR = max(0.1, _v2910_envf("ICTPRO_NEAR_ATR", 0.5))
+ICTPRO_COOLDOWN_H = max(0.0, _v2910_envf("ICTPRO_COOLDOWN_H", 6.0))
+ICTPRO_MONITOR_S = max(1.0, _v2910_envf("ICTPRO_MONITOR_S", 3.0))
+ICTPRO_DATA_TFS = ("M1", "M5", "M15", "H1")
+_ICTPRO_LOCK = threading.RLock()
+_ICTPRO_DIAG = {}
+_ICTPRO_MON = {"started": False, "passes": 0, "events": 0, "err": ""}
+
+# ---- Deriv routing for the ictpro worker only (ICT / Scan Zone stay as configured) ----------------------------------
+_V2916_PREV_BLOCKED = _v28_deriv_blocked
+
+
+def _v28_deriv_blocked():
+    if ICTPRO_USE_DERIV and _v28_alert_ctx():
+        if str((getattr(_TG_CTX, "v", None) or {}).get("worker") or "").lower() == "ictpro":
+            return not ALERT_USE_DERIV
+    return _V2916_PREV_BLOCKED()
+
+
+def _v29_deriv_wanted(symbol, timeframe):
+    if not DERIV_CANDLES_PRIMARY or symbol not in DERIV_SYMBOL_MAP or timeframe not in DVC_GRAN or _DVC_CLIENT.fatal:
+        return False
+    if _v28_deriv_blocked():
+        return False
+    ctx = getattr(_TG_CTX, "v", None) or {}
+    if ctx.get("alert_worker"):
+        w = str(ctx.get("worker") or "").lower()
+        if w == "ictpro" and ICTPRO_USE_DERIV:
+            return True
+        if w in ("scanzone", "ict", "ictpro") and not DERIV_CANDLES_SCANNERS:
+            return False
+        if not DERIV_CANDLES_ALERTS:
+            return False
+    return True
+
+
+# ---- persistence (migration 4) -------------------------------------------------------------------------------------
+def _mx_mig_4(con):
+    con.execute("""CREATE TABLE IF NOT EXISTS ictpro_setups(setup_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, direction TEXT NOT NULL,
+        entry REAL, sl REAL, tp1 REAL, tp2 REAL, tp3 REAL, zone_lo REAL, zone_hi REAL, rr1 REAL, rr2 REAL, rr3 REAL, score REAL, atr REAL,
+        evidence TEXT, source TEXT, state TEXT NOT NULL, approach INTEGER, tp_hits INTEGER DEFAULT 0, created_at REAL, entered_at REAL,
+        closed_at REAL, outcome TEXT, r_result REAL, expires_at REAL, zone_fp TEXT, event_fp TEXT, model TEXT, zone_tf TEXT)""")
+    con.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_ictpro_active_zone ON ictpro_setups(symbol,direction,zone_fp) WHERE closed_at IS NULL")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_ictpro_active ON ictpro_setups(symbol,closed_at)")
+    con.execute("""CREATE TABLE IF NOT EXISTS ictpro_events(id INTEGER PRIMARY KEY AUTOINCREMENT, setup_id TEXT NOT NULL, event TEXT NOT NULL,
+        price REAL, ts REAL, detail TEXT, UNIQUE(setup_id,event))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS ictpro_notifications(setup_id TEXT NOT NULL, event TEXT NOT NULL, chat_id INTEGER NOT NULL,
+        ts REAL, PRIMARY KEY(setup_id,event,chat_id))""")
+
+
+_MX_MIGRATIONS = tuple(_MX_MIGRATIONS) + ((4, "ICT PRO strict engine: setups, once-only events, notification claims", _mx_mig_4),)
+
+
+def _ictpro_ready():
+    _mx_db_ready()
+    mx_migrate()
+
+
+# ---- evaluation ----------------------------------------------------------------------------------------------------
+def _ictpro_fmt(symbol, v):
+    try:
+        return f"{float(v):.{int(SYMBOLS_MAP[symbol]['decimals'])}f}"
+    except Exception:
+        return str(v)
+
+
+def _ictpro_gate(symbol, it, frames, live):
+    """The four mandatory ICT conditions + RR + geometry + score. -> {"ok","conds","failed"}"""
+    d = it["dir"]
+    sign = 1 if d == "BUY" else -1
+    zq = it.get("zq") or {}
+    conf = dict(_pro_confirmation(frames, d))
+    atr = float(it.get("atr") or 0)
+    entry, sl = it.get("entry"), it.get("sl")
+    tps = list(it.get("tps") or [])
+    rrs = list(it.get("rrs") or [])
+    zone_ok = (it.get("zone") is not None and not zq.get("pierced") and sign * (live - sl) > 0 and
+               ((d == "BUY" and sl < it["low"]) or (d == "SELL" and sl > it["high"])) and
+               atr > 0 and (it["high"] - it["low"]) <= 2.5 * atr and not it.get("wide"))
+    sweep_ok = bool(conf.get("Sweep")) or bool(it.get("sweep_zone")) or bool(zq.get("swept"))
+    disp_ok = bool(conf.get("Displacement")) or (bool(zq) and float(zq.get("impulse") or 0) >= 1.2)
+    confirm_ok = bool(conf.get("MSS/BOS"))
+    if not confirm_ok:
+        try:
+            confirm_ok = (confirmation_status(symbol, it, live) or {}).get("state") == "CONFIRMED"
+        except Exception:
+            confirm_ok = False
+    conds = {"Valid ICT zone": zone_ok, "Liquidity sweep": sweep_ok, "Displacement": disp_ok, "Confirmation": confirm_ok}
+    geo = False
+    try:
+        e, s, t1, t2, t3 = float(entry), float(sl), float(tps[0]), float(tps[1]), float(tps[2])
+        geo = (s < e < t1 < t2 < t3) if d == "BUY" else (s > e > t1 > t2 > t3)
+    except Exception:
+        geo = False
+    rr1 = rrs[0] if rrs else 0
+    extra = {f"RR TP1 >= {ICTPRO_MIN_RR:g}": bool(rr1 and rr1 >= ICTPRO_MIN_RR), "Entry/SL/TP geometry": geo,
+             f"Score >= {ICTPRO_MIN_SCORE:g}": float(it.get("score") or 0) >= ICTPRO_MIN_SCORE}
+    allc = dict(conds, **extra)
+    return {"ok": all(allc.values()), "conds": allc, "failed": [k for k, v in allc.items() if not v], "rr1": rr1}
+
+
+def _ictpro_data_check(symbol):
+    """Deriv-only, consistent, fresh. -> (ok, reason, live_tick)"""
+    now = time.time()
+    for tf in ICTPRO_DATA_TFS:
+        if _SRC.get((symbol, tf)) != "Deriv":
+            return False, f"{tf} candles not from Deriv ({_SRC.get((symbol, tf))})", None
+        st = _DVC_STORE.get((symbol, tf))
+        if not st or now - st["t"] > DVC_REFRESH_S.get(tf, 30) * 3 + 20:
+            return False, f"{tf} Deriv candles stale", None
+    tk = _deriv_quote(symbol)
+    if not tk:
+        return False, "no fresh Deriv tick", None
+    return True, "", tk
+
+
+def ictpro_evaluate(symbol):
+    r = {"symbol": symbol, "status": "NO SIGNAL", "reasons": [], "t": time.time()}
+    try:
+        ict = build_ict_analysis(symbol, force=True)
+    except Exception as exc:
+        r.update(status="DATA UNAVAILABLE", reasons=[f"analysis error {type(exc).__name__}"])
+        return r
+    frames = ict.get("frames") or {}
+    if ict.get("status") == "DATA INSUFFICIENT" or not frames:
+        r.update(status="DATA UNAVAILABLE", reasons=["not enough validated candles"])
+        return r
+    ok, why, tk = _ictpro_data_check(symbol)
+    if not ok:
+        r.update(status="DATA UNAVAILABLE", reasons=[why])
+        return r
+    live = float(tk["price"])
+    r["source"], r["live"] = "Deriv", live
+    try:
+        sess = session_info(symbol)
+    except Exception:
+        sess = {"quality": "MEDIUM", "name": ""}
+    if sess.get("quality") == "CLOSED":
+        r["reasons"].append("session closed")
+        return r
+    try:
+        news = _scan_news_note(symbol).strip()
+    except Exception:
+        news = ""
+    if news.startswith("🚨"):
+        r["reasons"].append("high-impact news window")
+        return r
+    try:
+        setups = _pro_best_setups(symbol, True, ict, sess, silver_bullet_info(), limit=6)
+    except Exception as exc:
+        r["reasons"].append(f"zone scan error {type(exc).__name__}")
+        return r
+    passing, best_fail = [], None
+    for it in setups:
+        g = _ictpro_gate(symbol, it, frames, live)
+        if g["ok"]:
+            passing.append((it, g))
+        elif best_fail is None or len(g["failed"]) < len(best_fail[1]["failed"]):
+            best_fail = (it, g)
+    if len({it["dir"] for it, _ in passing}) > 1:
+        r.update(status="WAIT", reasons=["opposing valid ICT PRO setups (conflict)"])
+        return r
+    if not passing:
+        if best_fail:
+            r["reasons"].append(f"best {best_fail[0]['dir']} candidate missing: " + ", ".join(best_fail[1]["failed"]))
+        else:
+            r["reasons"].append("no ICT zone candidates")
+        return r
+    it, g = max(passing, key=lambda x: x[0]["score"])
+    r.update(status="SIGNAL", it=it, gate=g, ts_candle=ict.get("ts"))
+    return r
+
+
+# ---- persistence / lifecycle ----------------------------------------------------------------------------------------
+def _ictpro_event(con, sid, event, price, detail, ts=None):
+    cur = con.execute("INSERT OR IGNORE INTO ictpro_events(setup_id,event,price,ts,detail) VALUES(?,?,?,?,?)",
+                      (sid, event, price, ts or time.time(), detail))
+    return cur.rowcount == 1
+
+
+def _ictpro_create(symbol, it, g, live, source):
+    _ictpro_ready()
+    d, atr = it["dir"], float(it["atr"])
+    tol, etol = MX_ZONE_TOL_ATR * atr, MX_EVENT_TOL_ATR * atr
+    mid = (it["low"] + it["high"]) / 2
+    zfp = _mx_fp(symbol, d, int(round(mid / max(tol, 1e-9))))
+    efp = _mx_fp(symbol, d, int(round(float(it["sl"]) / max(etol, 1e-9))))
+    now = time.time()
+    sid = f"IP-{symbol}-{datetime.now(timezone.utc).strftime('%y%m%d%H%M')}-{os.urandom(2).hex()}"
+    ev = "; ".join([k for k, v in g["conds"].items() if v][:4] + [str(x)[:60] for x in (it.get("pros") or [])[:3]])
+    with _ICTPRO_LOCK, _pro_db() as con:
+        if not con.in_transaction:
+            con.execute("BEGIN IMMEDIATE")
+        for osid, od, in con.execute("SELECT setup_id,direction FROM ictpro_setups WHERE symbol=? AND closed_at IS NULL", (symbol,)).fetchall():
+            return ("CONFLICT" if od != d else "DUP"), f"active ICT PRO setup {osid} ({od})"
+        if ICTPRO_COOLDOWN_H > 0:
+            for osid, osl in con.execute("SELECT setup_id,sl FROM ictpro_setups WHERE symbol=? AND direction=? AND closed_at IS NOT NULL AND closed_at>?",
+                                         (symbol, d, now - ICTPRO_COOLDOWN_H * 3600)).fetchall():
+                if abs(osl - it["sl"]) <= etol:
+                    return "DUP", f"same market event already traded by {osid}"
+        rrs = list(it["rrs"]) + [None] * 3
+        try:
+            con.execute("""INSERT INTO ictpro_setups(setup_id,symbol,direction,entry,sl,tp1,tp2,tp3,zone_lo,zone_hi,rr1,rr2,rr3,score,atr,evidence,source,
+                state,approach,tp_hits,created_at,expires_at,zone_fp,event_fp,model,zone_tf) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PENDING',?,0,?,?,?,?,?,?)""",
+                        (sid, symbol, d, it["entry"], it["sl"], it["tps"][0], it["tps"][1], it["tps"][2], it["low"], it["high"], rrs[0], rrs[1], rrs[2],
+                         it["score"], atr, ev, source, 1 if live > it["entry"] else -1, now, now + ICTPRO_TTL_MIN * 60, zfp, efp, it.get("model"), it.get("tf")))
+        except sqlite3.IntegrityError as exc:
+            return "DUP", f"unique constraint: {exc}"
+        _ictpro_event(con, sid, "SETUP CONFIRMED", it["entry"], ev, now)
+    return "NEW", sid
+
+
+def _ictpro_subs(symbol):
+    out = set()
+    try:
+        with _pro_db() as con:
+            out |= {int(c) for c, sy in con.execute("SELECT chat_id,symbol FROM alert_subscriptions WHERE active=1").fetchall() if sy == symbol}
+    except Exception:
+        pass
+    try:
+        out |= {int(c) for c, sy in _registry_subs("ictpro") if sy == symbol}
+    except Exception:
+        pass
+    return sorted(out)
+
+
+_ICTPRO_TITLES = {"SETUP CONFIRMED": "✅ SETUP CONFIRMED", "NEAR ENTRY": "📍 NEAR ENTRY", "ENTRY": "🎯 ENTRY", "TP1": "💰 TP1 HIT", "TP2": "💰 TP2 HIT",
+                  "TP3": "🏆 TP3 HIT · setup closed", "SL": "🛑 SL HIT · setup closed", "CANCELLED": "⚪ CANCELLED", "INVALIDATED": "❌ INVALIDATED"}
+
+
+def ictpro_text(row, event, price, detail=""):
+    (sid, sym, d, entry, sl, tp1, tp2, tp3, lo, hi, rr1, rr2, rr3, score, ev, src, created) = row
+    f = lambda v: _ictpro_fmt(sym, v)
+    head = f"👑 <b>ICT PRO · {d} {sym}</b>\n{_ICTPRO_TITLES.get(event, event)}"
+    if event == "SETUP CONFIRMED":
+        body = (f"\nEntry zone <code>{f(lo)} – {f(hi)}</code> · Entry <code>{f(entry)}</code>\nSL <code>{f(sl)}</code>\n"
+                f"TP1 <code>{f(tp1)}</code> · TP2 <code>{f(tp2)}</code> · TP3 <code>{f(tp3)}</code>\n"
+                f"RR TP1 1:{rr1:.1f} · TP2 1:{rr2:.1f} · TP3 1:{rr3:.1f}\n"
+                f"Evidence: {html.escape(ev)}\nSetup quality score {score:.0f}/100 (not a win rate)")
+    else:
+        body = f"\nPrice <code>{f(price)}</code>" + (f" · {html.escape(detail)}" if detail else "") + f"\nEntry {f(entry)} · SL {f(sl)}"
+    return (head + body + f"\nSource {src} · {_kh_time(time.time())} (UTC+7)\nID <code>{html.escape(sid)}</code>\n"
+            "<i>Paper/analysis only · no guarantee of outcome.</i>")
+
+
+def _ictpro_send(sid, event, price, detail=""):
+    """Once per (setup, event, chat). Claim first; roll the claim back if Telegram refuses so it retries."""
+    with _pro_db() as con:
+        r = con.execute("SELECT setup_id,symbol,direction,entry,sl,tp1,tp2,tp3,zone_lo,zone_hi,rr1,rr2,rr3,score,evidence,source,created_at "
+                        "FROM ictpro_setups WHERE setup_id=?", (sid,)).fetchone()
+    if not r:
+        return 0
+    text, n = ictpro_text(r, event, price, detail), 0
+    for chat in _ictpro_subs(r[1]):
+        with _pro_db() as con:
+            claimed = con.execute("INSERT OR IGNORE INTO ictpro_notifications(setup_id,event,chat_id,ts) VALUES(?,?,?,?)", (sid, event, chat, time.time())).rowcount == 1
+        if not claimed:
+            continue
+        ok = False
+        try:
+            res = _topic_send("ictpro", chat_id=chat, text=text, parse_mode="HTML")
+            ok = bool(res and res.get("ok"))
+        except Exception as exc:
+            print("V29.16 ICT PRO send error:", type(exc).__name__, exc)
+        if ok:
+            n += 1
+        else:
+            with _pro_db() as con:
+                con.execute("DELETE FROM ictpro_notifications WHERE setup_id=? AND event=? AND chat_id=?", (sid, event, chat))
+    return n
+
+
+def _ictpro_tick_pass(now=None, ticks=None, notify=None):
+    """Process every open ICT PRO setup against the in-memory Deriv tick. -> list of (sid, event, price, detail) newly recorded."""
+    _ictpro_ready()
+    now = now or time.time()
+    ticks = _DERIV_FEED.ticks if ticks is None else ticks
+    out = []
+    with _ICTPRO_LOCK, _pro_db() as con:
+        rows = con.execute("SELECT setup_id,symbol,direction,entry,sl,tp1,tp2,tp3,atr,state,approach,tp_hits,created_at,expires_at,rr3,source "
+                           "FROM ictpro_setups WHERE closed_at IS NULL").fetchall()
+        for sid, sym, d, entry, sl, tp1, tp2, tp3, atr, state, appr, hits, created, exp, rr3, src in rows:
+            def rec(ev, px, detail="", close=None, r=None):
+                if _ictpro_event(con, sid, ev, px, detail, now):
+                    out.append((sid, ev, px, detail))
+                if close:
+                    con.execute("UPDATE ictpro_setups SET state=?,closed_at=?,outcome=?,r_result=? WHERE setup_id=?", (close, now, close, r, sid))
+            ds = _deriv_symbol(sym)
+            tk = ticks.get(ds) if ds else None
+            fresh = bool(tk) and now - tk["t"] <= DERIV_MAX_TICK_AGE_S and tk["t"] >= created
+            if state == "PENDING" and now > exp:
+                rec("CANCELLED", entry, "not reached before expiry", "CANCELLED", 0.0)
+                continue
+            if not fresh:
+                continue
+            px, sign = float(tk["price"]), (1 if d == "BUY" else -1)
+            if state == "PENDING":
+                if sign * (px - sl) <= 0:
+                    rec("INVALIDATED", px, "price broke the invalidation level before entry", "INVALIDATED", 0.0)
+                    continue
+                if sign * (px - tp1) >= 0:
+                    rec("CANCELLED", px, "TP1 reached before entry (setup missed)", "CANCELLED", 0.0)
+                    continue
+                if appr * (px - entry) <= 0:
+                    rec("ENTRY", px, "price reached entry")
+                    con.execute("UPDATE ictpro_setups SET state='ENTERED',entered_at=? WHERE setup_id=?", (now, sid))
+                    state = "ENTERED"
+                elif abs(px - entry) <= ICTPRO_NEAR_ATR * atr:
+                    rec("NEAR ENTRY", px, "within %.1f ATR of entry" % ICTPRO_NEAR_ATR)
+                    continue
+                else:
+                    continue
+            if state == "ENTERED":
+                if sign * (px - sl) <= 0:
+                    rec("SL", sl, ("after TP%d" % hits) if hits else "", "SL", -1.0)
+                    continue
+                reached = 0
+                for n, price in ((1, tp1), (2, tp2), (3, tp3)):
+                    if sign * (px - price) >= 0:
+                        reached = n
+                if reached > hits:
+                    for n, price in ((1, tp1), (2, tp2), (3, tp3)):
+                        if hits < n <= reached:
+                            rec("TP%d" % n, price, "")
+                    con.execute("UPDATE ictpro_setups SET tp_hits=? WHERE setup_id=?", (reached, sid))
+                    if reached == 3:
+                        rec("TP3", tp3, "all targets reached", "TP3", rr3)
+    for sid, ev, px, detail in out:
+        (notify or _ictpro_send)(sid, ev, px, detail)
+    return out
+
+
+# ---- workers --------------------------------------------------------------------------------------------------------
+def _ictpro_strict_worker():
+    _TG_CTX.v = {"alert_worker": True, "worker": "ictpro"}
+    last_hb = 0.0
+    print(f"V29.16 ICT PRO strict engine · scan {ICTPRO_SCAN_INTERVAL_S}s · min RR {ICTPRO_MIN_RR:g} · min score {ICTPRO_MIN_SCORE:g} · Deriv={ICTPRO_USE_DERIV}")
+    while True:
+        t0 = time.time()
+        try:
+            _ictpro_ready()
+            with _pro_db() as con:
+                syms = {sy for _c, sy in con.execute("SELECT chat_id,symbol FROM alert_subscriptions WHERE active=1").fetchall()}
+            syms |= {sy for _c, sy in _registry_subs("ictpro")}
+            for symbol in sorted(s for s in syms if s in SYMBOLS_MAP):
+                if _v294_closed(symbol):
+                    _ICTPRO_DIAG[symbol] = {"t": time.time(), "status": "MARKET CLOSED", "reasons": []}
+                    continue
+                res = ictpro_evaluate(symbol)
+                _ICTPRO_DIAG[symbol] = {"t": time.time(), "status": res["status"], "reasons": res.get("reasons", []), "source": res.get("source")}
+                if res["status"] == "SIGNAL":
+                    kind, info = _ictpro_create(symbol, res["it"], res["gate"], res["live"], res.get("source", "Deriv"))
+                    _ICTPRO_DIAG[symbol]["created"] = f"{kind} {info}"
+                    if kind == "NEW":
+                        _ictpro_send(info, "SETUP CONFIRMED", res["it"]["entry"])
+            if time.time() - last_hb > 600:
+                last_hb = time.time()
+                print("V29.16 ICT PRO alive · " + " | ".join(f"{k}: {v['status']} {'; '.join(v['reasons'])[:80]}" for k, v in _ICTPRO_DIAG.items()))
+        except Exception as exc:
+            print("V29.16 ICT PRO worker error:", type(exc).__name__, exc)
+        time.sleep(max(1.0, ICTPRO_SCAN_INTERVAL_S - (time.time() - t0)))
+
+
+def _ictpro_monitor_loop():
+    while True:
+        time.sleep(ICTPRO_MONITOR_S)
+        try:
+            n = len(_ictpro_tick_pass())
+            _ICTPRO_MON.update(passes=_ICTPRO_MON["passes"] + 1, events=_ICTPRO_MON["events"] + n, err="")
+            with _pro_db() as con:
+                for (sy,) in con.execute("SELECT DISTINCT symbol FROM ictpro_setups WHERE closed_at IS NULL").fetchall():
+                    ds = _deriv_symbol(sy)
+                    if ds:
+                        _DERIV_FEED.ensure(ds)
+        except Exception as exc:
+            _ICTPRO_MON["err"] = f"{type(exc).__name__}: {str(exc)[:80]}"
+            print("V29.16 ICT PRO monitor error:", _ICTPRO_MON["err"])
+
+
+_V2916_PREV_LEGACY = _pro_alert_worker_legacy
+
+
+def _pro_alert_worker_legacy():
+    if ICTPRO_EVENT_FEED:
+        return _V2916_PREV_LEGACY()
+    return _ictpro_strict_worker()
+
+
+_V2916_PREV_MAIN = main
+
+
+def main():
+    if not _ICTPRO_MON["started"]:
+        _ICTPRO_MON["started"] = True
+        threading.Thread(target=_ictpro_monitor_loop, name="v2916-ictpro-monitor", daemon=True).start()
+    return _V2916_PREV_MAIN()
+
+
+def _ictpro_status_text():
+    _ictpro_ready()
+    lines = ["👑 <b>ICT PRO STATUS</b>",
+             f"Mode <b>{'EVENT FEED (legacy)' if ICTPRO_EVENT_FEED else 'STRICT SIGNAL ENGINE'}</b> · scan {ICTPRO_SCAN_INTERVAL_S}s · monitor {ICTPRO_MONITOR_S:g}s · "
+             f"min RR {ICTPRO_MIN_RR:g} · min score {ICTPRO_MIN_SCORE:g} · Deriv {ICTPRO_USE_DERIV}"]
+    for sy, v in _ICTPRO_DIAG.items():
+        lines.append(f"• {sy}: <b>{v['status']}</b> {html.escape('; '.join(v.get('reasons') or [])[:140])} ({int(time.time() - v['t'])}s ago)")
+    with _pro_db() as con:
+        rows = con.execute("SELECT setup_id,symbol,direction,state,tp_hits,entry,sl FROM ictpro_setups WHERE closed_at IS NULL").fetchall()
+        cnt = con.execute("SELECT outcome,COUNT(*) FROM ictpro_setups WHERE closed_at IS NOT NULL GROUP BY 1").fetchall()
+    lines.append(f"Open: {len(rows)}" + "".join(f"\n  {r[2]} {r[1]} {r[3]} TP{r[4]} entry {r[5]} SL {r[6]}" for r in rows))
+    lines.append("Closed: " + (", ".join(f"{k} {n}" for k, n in cnt) or "none") + " · monitor passes %d events %d" % (_ICTPRO_MON["passes"], _ICTPRO_MON["events"]))
+    lines.append("<i>No win rate is reported: it needs a forward-tested sample, segmented by symbol/timeframe/setup/market condition.</i>")
+    return "\n".join(lines)
+
+
+_V2911_CMDS["/ictpro_status"] = _ictpro_status_text
+BUILD_VERSION = "V29.16 ICT PRO STRICT ENGINE · " + BUILD_VERSION
+BUILD_LOG = [("V29.16", "ICT PRO strict trade-ready engine (4 mandatory ICT conditions, RR>=2, Deriv, 7 min scan, persisted tick-monitored lifecycle, once-only events); "
+              "legacy event feed behind ICTPRO_EVENT_FEED=1")] + BUILD_LOG
+
+
+# =============================================================================
+# V29.17 · LILY MARKET DATA CHAIN: Twelve Data (primary) -> Deriv (fallback) -> DATA UNAVAILABLE   (approved: "Twelve Data primary")
+#   Found by reading the code: V29 put a Deriv-first snapshot in front of the V27.3 Twelve-first one, and its Yahoo "BACKUP" step let a
+#   delayed/scaled quote through. Also build_ict_analysis fetches each timeframe independently, so one analysis could mix providers.
+#   Now (XAUUSD Lily snapshot, set LILY_CHAIN=0 to restore V29.11 behaviour):
+#     1 Twelve /price + Twelve candles on every timeframe of the analysis (all must be labelled Twelve Data, price within 1.5 % of M5 close)
+#     2 else Deriv tick + Deriv candles on every timeframe (all must be labelled Deriv)
+#     3 else Deriv tick only (price-only snapshot, analysis empty, labelled) -> else DATA UNAVAILABLE (no Yahoo unless LILY_ALLOW_YAHOO=1)
+#   The actual source, timestamp and the reason for any fallback are in the snapshot. A snapshot that came from a fallback is re-tried against
+#   Twelve after 20 s (automatic return when Twelve recovers). Image Analysis and non-XAUUSD Lily paths are NOT changed in this step.
+# =============================================================================
+LILY_CHAIN = (os.environ.get("LILY_CHAIN") or "1").strip().lower() not in ("0", "false", "no", "off")
+LILY_ALLOW_YAHOO = (os.environ.get("LILY_ALLOW_YAHOO") or "0").strip().lower() in ("1", "true", "yes", "on")
+LILY_FALLBACK_RETRY_S = 20.0
+LILY_PRICE_TOL = 0.015
+_LC_LABELS = {}                      # (symbol, tf) -> (source label, time, stage)
+_LC_STATE = {"last": None, "t": 0.0, "fallback": "", "events": []}
+
+
+def _lc_stage():
+    return (getattr(_TG_CTX, "v", None) or {}).get("lily_chain")
+
+
+@contextlib.contextmanager
+def _lc_stage_scope(stage):
+    prev = getattr(_TG_CTX, "v", None)
+    _TG_CTX.v = dict(prev or {}, lily_chain=stage)          # child threads copy this dict (see _ctx_thread_init)
+    try:
+        yield
+    finally:
+        _TG_CTX.v = prev
+
+
+_V2917_PREV_YAHOO = _yahoo_candles
+
+
+def _yahoo_candles(symbol, timeframe):
+    if _lc_stage() and not LILY_ALLOW_YAHOO:
+        return None, "Yahoo disabled in the Lily Twelve -> Deriv chain"
+    return _V2917_PREV_YAHOO(symbol, timeframe)
+
+
+_V2917_PREV_WANTED = _v29_deriv_wanted
+
+
+def _v29_deriv_wanted(symbol, timeframe):
+    if _lc_stage() == "twelve":
+        return False                                        # Twelve first: Deriv only after Twelve failed
+    return _V2917_PREV_WANTED(symbol, timeframe)
+
+
+_V2917_PREV_FETCH_REMOTE = _fetch_remote
+
+
+def _fetch_remote(symbol, timeframe, allow_twelve=None):
+    stage = _lc_stage()
+    res = _V2917_PREV_FETCH_REMOTE(symbol, timeframe, allow_twelve)
+    if stage:
+        _LC_LABELS[(symbol, timeframe)] = (_SRC.get((symbol, timeframe)) if res and res[2] else None, time.time(), stage)
+    return res
+
+
+def _lc_labels(symbol, analysis, since):
+    out = {}
+    for tf, fr in ((analysis or {}).get("frames") or {}).items():
+        if not fr:
+            continue
+        lab = _LC_LABELS.get((symbol, tf))
+        out[tf] = lab[0] if lab and lab[1] >= since else _SRC.get((symbol, tf))
+    return out
+
+
+def _lc_ok(an):
+    return isinstance(an, dict) and not an.get("error") and an.get("status") != "DATA INSUFFICIENT" and bool(an.get("frames"))
+
+
+def _lc_note(msg):
+    _LC_STATE["events"] = (_LC_STATE["events"] + [(time.time(), msg)])[-8:]
+
+
+_V2917_PREV_SNAPSHOT = _lily_market_snapshot
+
+
+def _lily_market_snapshot(force=False):
+    if not LILY_CHAIN or LILY_SYMBOL not in SYMBOLS_MAP:
+        return _V2917_PREV_SNAPSHOT(force)
+    sym, now = LILY_SYMBOL, time.time()
+    with _LILY_SNAPSHOT_LOCK:
+        hit = _LILY_SNAPSHOT_CACHE.get("value")
+        age = now - _LILY_SNAPSHOT_CACHE.get("t", 0)
+        if not force and hit and age < LILY_SNAPSHOT_CACHE_S:
+            twelve_ok_again = _TWELVE_COOLDOWN["until"] <= now and _twelve_has_key()
+            if str(hit.get("source", "")).startswith("Twelve") or age < LILY_FALLBACK_RETRY_S or not twelve_ok_again:
+                return hit, ""
+    why = []
+
+    def store(snap):
+        _LC_STATE.update(last=snap["source"], t=time.time(), fallback=" · ".join(why))
+        if why:
+            _lc_note("fallback: " + " · ".join(why))
+        with _LILY_SNAPSHOT_LOCK:
+            _LILY_SNAPSHOT_CACHE.update(t=time.time(), value=snap)
+        return snap, ""
+
+    # 1) Twelve Data ------------------------------------------------------------------------------------------------
+    if _twelve_has_key() and _twelve_allowed() and _TWELVE_COOLDOWN["until"] <= time.time():
+        t0 = time.time()
+        try:
+            with _lc_stage_scope("twelve"), _twelve_primary_scope(True), _feature_data_access(allow_twelve=True, anchor=False):
+                p = _rt_twelve(sym)
+                if not (p and p > 0):
+                    e = _TWELVE_LAST_ERR.get(sym)
+                    why.append("Twelve /price unavailable" + (": " + e[1] if e and time.time() - e[0] < 900 else ""))
+                else:
+                    an = build_ict_analysis(sym, force=bool(force))
+                    labs = _lc_labels(sym, an, t0) if _lc_ok(an) else {}
+                    m5 = (an.get("frames") or {}).get("M5") if _lc_ok(an) else None
+                    ref = float(an.get("price")) if _lc_ok(an) and an.get("price") else None
+                    if not _lc_ok(an):
+                        why.append("Twelve candles unavailable")
+                    elif set(labs.values()) != {"Twelve Data"}:
+                        why.append("Twelve candles incomplete/mixed providers " + str(sorted({str(v) for v in labs.values()})))
+                    elif ref and abs(p - ref) / ref > LILY_PRICE_TOL:
+                        why.append("Twelve price/candle mismatch")
+                    else:
+                        return store({"symbol": sym, "price": float(p), "source": "Twelve Data /price + Twelve Data candles", "as_of": time.time(),
+                                      "age_s": 0.0, "analysis": an, "plan": an.get("plan"), "delayed": False, "providers": labs, "chain": "Twelve"})
+        except Exception as exc:
+            why.append("Twelve error " + type(exc).__name__)
+    else:
+        why.append("Twelve in cooldown/not configured")
+
+    # 2) Deriv --------------------------------------------------------------------------------------------------------
+    t1 = time.time()
+    dq = None
+    try:
+        with _lc_stage_scope("deriv"), _twelve_primary_scope(False), _feature_data_access(allow_twelve=False, anchor=False):
+            dq = _deriv_quote(sym)
+            if dq:
+                an = build_ict_analysis(sym, force=True)
+                labs = _lc_labels(sym, an, t1) if _lc_ok(an) else {}
+                if _lc_ok(an) and set(labs.values()) == {"Deriv"}:
+                    return store({"symbol": sym, "price": float(dq["price"]), "source": "Deriv spot + Deriv candles (Twelve unavailable)",
+                                  "as_of": dq["t"], "age_s": max(0.0, time.time() - dq["t"]), "analysis": an, "plan": an.get("plan"),
+                                  "delayed": False, "quote_error": " · ".join(why), "providers": labs, "chain": "Deriv"})
+                why.append("Deriv candles incomplete/mixed " + str(sorted({str(v) for v in labs.values()})) if _lc_ok(an) else "Deriv candles unavailable")
+            else:
+                why.append("Deriv tick unavailable")
+    except Exception as exc:
+        why.append("Deriv error " + type(exc).__name__)
+    if dq:
+        return store({"symbol": sym, "price": float(dq["price"]), "source": "Deriv spot only (no validated candles)", "as_of": dq["t"],
+                      "age_s": max(0.0, time.time() - dq["t"]), "analysis": {}, "plan": None, "delayed": False,
+                      "quote_error": " · ".join(why), "providers": {}, "chain": "Deriv-price-only"})
+    if LILY_ALLOW_YAHOO:
+        try:
+            bk = _dv_backup_quote(sym)
+        except Exception:
+            bk = None
+        if bk:
+            why.append("Yahoo backup (LILY_ALLOW_YAHOO=1)")
+            return store({"symbol": sym, "price": bk["price"], "source": "Yahoo BACKUP (scaled)", "as_of": bk["t"], "age_s": 0.0, "analysis": {},
+                          "plan": None, "delayed": True, "quote_error": " · ".join(why), "providers": {}, "chain": "Yahoo"})
+    _LC_STATE.update(last="DATA UNAVAILABLE", t=time.time(), fallback=" · ".join(why))
+    _lc_note("DATA UNAVAILABLE: " + " · ".join(why))
+    return None, "DATA UNAVAILABLE (Twelve Data and Deriv both failed): " + " · ".join(why)
+
+
+_V2917_PREV_API_TEXT = _v2911_api_text
+
+
+def _v2917_api_text():
+    st = _LC_STATE
+    ev = "".join(f"\n  {int(time.time() - t)}s ago · {html.escape(m[:140])}" for t, m in st["events"][-4:])
+    return (_V2917_PREV_API_TEXT() + "\n\n🌸 <b>LILY DATA CHAIN</b> (Twelve Data → Deriv → DATA UNAVAILABLE)\n"
+            f"Mode {'ON' if LILY_CHAIN else 'OFF'} · Yahoo {'allowed' if LILY_ALLOW_YAHOO else 'disabled'} · last source "
+            f"<b>{html.escape(str(st['last']))}</b>" + (f" ({int(time.time() - st['t'])}s ago)" if st["t"] else "") +
+            f"\nTwelve cooldown {max(0, int(_TWELVE_COOLDOWN['until'] - time.time()))}s" + (f"\nLast fallback reason: {html.escape(st['fallback'][:160])}" if st["fallback"] else "") + ev)
+
+
+_v2911_api_text = _v2917_api_text
+_V2911_CMDS["/api_status"] = _v2917_api_text
+BUILD_VERSION = "V29.17 LILY CHAIN TWELVE → DERIV → UNAVAILABLE · " + BUILD_VERSION
+BUILD_LOG = [("V29.17", "Lily snapshot: Twelve Data primary, Deriv fallback, DATA UNAVAILABLE; no Yahoo, no mixed-provider candles, source/timestamp/fallback reason shown, "
+              "auto-return to Twelve after recovery")] + BUILD_LOG
+
+
+# ==========================================================================================================
+# V29.18 · TOPIC ALERT — institutional-style economic-calendar alerts (CALENDAR ONLY, as approved)
+#
+#   Source   : the economic-calendar feed already used by the bot (_news_fetch). NO breaking-news source,
+#              no scraping, nothing invented. The feed rows carry ts/title/cur/impact/forecast/previous and NO
+#              "actual": whenever an actual value is absent the alert says UNCONFIRMED instead of guessing.
+#   Stages   : PRE-RELEASE (NEWS_TOPIC_PRE_MIN before) -> RELEASE REVIEW (NEWS_TOPIC_REVIEW_MIN after) ->
+#              UPDATE (only when forecast/previous/actual materially changed since the last message).
+#   Safety   : once-only per (event, stage, chat) with a persistent claim (rolled back if Telegram refuses),
+#              restart-safe (migration 5), identical-text dedupe from V29.12 still applies on top.
+#   Wording  : rule-based scenarios, never a prediction. "Impact confidence is not a win rate."
+#   Topic    : the existing "analyze" topic (NEWS_TOPIC_CATEGORY). No fifth topic was created.
+# ==========================================================================================================
+NEWS_TOPIC_ON = (os.environ.get("NEWS_TOPIC") or "1").strip().lower() in ("1", "true", "yes", "on")
+NEWS_TOPIC_CATEGORY = (os.environ.get("NEWS_TOPIC_CATEGORY") or "analyze").strip().lower()
+NEWS_TOPIC_PRE_MIN = max(5.0, float(os.environ.get("NEWS_TOPIC_PRE_MIN") or 15))
+NEWS_TOPIC_REVIEW_MIN = max(1.0, float(os.environ.get("NEWS_TOPIC_REVIEW_MIN") or 5))
+NEWS_TOPIC_REVIEW_MAX_MIN = max(NEWS_TOPIC_REVIEW_MIN + 5, float(os.environ.get("NEWS_TOPIC_REVIEW_MAX_MIN") or 90))
+NEWS_TOPIC_SCAN_S = max(10.0, float(os.environ.get("NEWS_TOPIC_SCAN_S") or 30))
+NEWS_TOPIC_IMPACTS = tuple(x.strip().title() for x in (os.environ.get("NEWS_TOPIC_IMPACTS") or "High").split(",") if x.strip())
+_NEWS_MON = {"started": False, "passes": 0, "sent": 0, "err": "", "last": 0.0, "events": 0}
+
+
+def _mx_mig_5(con):
+    con.execute("""CREATE TABLE IF NOT EXISTS news_events(event_key TEXT PRIMARY KEY, ts REAL, cur TEXT, title TEXT, impact TEXT,
+        forecast TEXT, previous TEXT, actual TEXT, px_pre TEXT, last_hash TEXT, first_seen REAL)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS news_notifications(event_key TEXT NOT NULL, stage TEXT NOT NULL, chat_id INTEGER NOT NULL,
+        ts REAL, PRIMARY KEY(event_key,stage,chat_id))""")
+
+
+_MX_MIGRATIONS = tuple(_MX_MIGRATIONS) + ((5, "Topic Alert news: events + once-only notification claims", _mx_mig_5),)
+
+_NEWS_ASSETS = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "NAS100", "BTCUSD", "ETHUSD")
+
+
+def _news_class(title):
+    t = str(title or "").lower()
+    if any(k in t for k in ("cpi", "pce", "ppi", "inflation", "price index")):
+        return "INFLATION"
+    if any(k in t for k in ("non-farm", "nfp", "payroll", "employment", "jobless", "unemployment", "adp", "claimant")):
+        return "LABOUR"
+    if any(k in t for k in ("fomc", "rate decision", "interest rate", "federal funds", "powell", "ecb", "boe", "boj", "press conference", "minutes")):
+        return "CENTRAL BANK"
+    if any(k in t for k in ("gdp", "retail sales", "ism", "pmi", "durable", "consumer", "sentiment", "confidence")):
+        return "GROWTH"
+    return "OTHER"
+
+
+def _news_num(v):
+    """'3.2%' -> 3.2, '215K' -> 215000, '-' / '' -> None."""
+    s = str(v or "").strip().replace(",", "")
+    if not s or s in ("-", "—", "n/a", "N/A"):
+        return None
+    mult = 1.0
+    if s[-1:] in ("K", "k"):
+        mult, s = 1e3, s[:-1]
+    elif s[-1:] in ("M", "m"):
+        mult, s = 1e6, s[:-1]
+    elif s[-1:] in ("B", "b"):
+        mult, s = 1e9, s[:-1]
+    elif s[-1:] == "T":
+        mult, s = 1e12, s[:-1]
+    s = s.rstrip("%").strip()
+    try:
+        return float(s) * mult
+    except ValueError:
+        return None
+
+
+def _news_hawkish_if_higher(title):
+    """True: a higher-than-forecast number is USD/currency-positive (inflation, jobs, growth, rates).
+    False: lower is positive (unemployment, jobless claims). None: no rule."""
+    t = str(title or "").lower()
+    if any(k in t for k in ("unemployment rate", "jobless", "claims")):
+        return False
+    return True if _news_class(title) != "OTHER" else None
+
+
+def _news_effects(cur, strong):
+    """Rule-based first-order effect of `cur` data being stronger (strong=True) or weaker than forecast.
+    Textbook relationships only: they often fail on the day (positioning, revisions, risk sentiment)."""
+    s = 1 if strong else -1
+    arrow = lambda x: "↑" if x > 0 else "↓"
+    if cur == "USD":
+        return [("USD", arrow(s)), ("XAUUSD", arrow(-s)), ("EURUSD", arrow(-s)), ("GBPUSD", arrow(-s)), ("USDJPY", arrow(s)),
+                ("US yields", arrow(s)), ("NAS100", arrow(-s)), ("BTCUSD / ETHUSD", arrow(-s))]
+    if cur == "EUR":
+        return [("EUR", arrow(s)), ("EURUSD", arrow(s))]
+    if cur == "GBP":
+        return [("GBP", arrow(s)), ("GBPUSD", arrow(s))]
+    if cur == "JPY":
+        return [("JPY", arrow(s)), ("USDJPY", arrow(-s))]
+    return [(cur or "?", arrow(s))]
+
+
+def _news_event_key(e):
+    return f"{int(float(e['ts']))}:{e.get('cur')}:{str(e.get('title'))[:80]}"
+
+
+def _news_collect(now=None, rows=None):
+    """Relevant events (impact filter, known currency, de-duplicated, conflicting duplicate values flagged)."""
+    now = now or time.time()
+    if rows is None:
+        rows, _err = _news_fetch()
+    wanted_cur = {c for cs in NEWS_CURRENCIES.values() for c in cs}
+    groups = {}
+    for e in rows or []:
+        try:
+            if e.get("impact") not in NEWS_TOPIC_IMPACTS or e.get("cur") not in wanted_cur:
+                continue
+            if abs(float(e["ts"]) - now) > 3 * 86400:
+                continue
+            groups.setdefault(_news_event_key(e), []).append(e)
+        except Exception:
+            continue
+    out = []
+    for key, lst in groups.items():
+        e = dict(lst[0])
+        e["key"] = key
+        e["sources"] = len(lst)
+        e["conflict"] = len({(x.get("forecast"), x.get("previous"), x.get("actual")) for x in lst}) > 1
+        out.append(e)
+    return sorted(out, key=lambda x: x["ts"])
+
+
+def _news_hash(e):
+    return _mx_fp(e.get("forecast"), e.get("previous"), e.get("actual"))[:16] if "_mx_fp" in globals() else str((e.get("forecast"), e.get("previous"), e.get("actual")))
+
+
+def _news_px(symbol):
+    try:
+        ds = _deriv_symbol(symbol)
+        rec = _DERIV_FEED.ticks.get(ds) if ds else None
+        if rec and time.time() - rec["t"] <= DERIV_MAX_TICK_AGE_S:
+            return float(rec["price"])
+    except Exception:
+        pass
+    return None
+
+
+def _news_db_event(e, now):
+    """Insert-once; returns (row_dict, changed_since_last_message)."""
+    with _pro_db() as con:
+        con.execute("INSERT OR IGNORE INTO news_events(event_key,ts,cur,title,impact,forecast,previous,actual,first_seen) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (e["key"], e["ts"], e["cur"], e["title"], e["impact"], e.get("forecast"), e.get("previous"), e.get("actual"), time.time()))
+        r = con.execute("SELECT forecast,previous,actual,px_pre,last_hash FROM news_events WHERE event_key=?", (e["key"],)).fetchone()
+    return {"forecast": r[0], "previous": r[1], "actual": r[2], "px_pre": r[3], "last_hash": r[4]}
+
+
+def news_text(e, stage, rec=None, px_now=None):
+    """The Topic Alert message (HTML). stage: PRE | REVIEW | UPDATE."""
+    rec = rec or {}
+    cls = _news_class(e["title"])
+    actual = e.get("actual") if e.get("actual") not in (None, "", "-") else None
+    f_n, a_n, p_n = _news_num(e.get("forecast")), _news_num(actual), _news_num(e.get("previous"))
+    when = datetime.fromtimestamp(float(e["ts"]), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    mins = (float(e["ts"]) - time.time()) / 60.0
+    head = {"PRE": "📰 NEWS · PRE-RELEASE", "REVIEW": "📰 NEWS · RELEASE REVIEW", "UPDATE": "📰 NEWS · UPDATE"}[stage]
+    L = [f"<b>{head}</b>", _A_LINE,
+         f"🚨 <b>{html.escape(str(e['title']))}</b> · {html.escape(str(e['cur']))} · {html.escape(str(e['impact']))} impact · {cls}",
+         f"⏰ {when}" + (f" · in <b>{max(0, int(mins))} min</b>" if stage == "PRE" and mins >= 0 else "")]
+    L.append(f"Forecast <b>{html.escape(str(e.get('forecast') or '-'))}</b> · Previous <b>{html.escape(str(e.get('previous') or '-'))}</b> · "
+             f"Actual <b>{html.escape(str(actual)) if actual else 'UNCONFIRMED'}</b>")
+    if not actual and stage != "PRE":
+        L.append("⚠️ Actual value is not provided by the calendar feed: no surprise reading is made. Check the official release before acting.")
+    hi = _news_hawkish_if_higher(e["title"])
+    if stage == "PRE" or not actual or a_n is None or f_n is None or hi is None:
+        for strong, label in ((True, "Stronger than forecast"), (False, "Weaker than forecast")):
+            if hi is False:
+                strong_eff = not strong
+            else:
+                strong_eff = strong
+            eff = _news_effects(e["cur"], strong_eff)
+            L.append(f"• <b>{label}</b> (rule-based, typical first reaction): " + " · ".join(f"{html.escape(a)} {d}" for a, d in eff))
+        L.append("• <b>In line</b>: reaction usually small / driven by details, revisions and the press conference.")
+    else:
+        surprise = a_n - f_n
+        if abs(surprise) < 1e-12:
+            L.append("• <b>Reading</b>: Actual = Forecast → in line; expect a muted or detail-driven reaction.")
+        else:
+            strong_eff = (surprise > 0) == bool(hi)
+            L.append(f"• <b>Reading</b>: Actual {'above' if surprise > 0 else 'below'} Forecast ({surprise:+g}) → "
+                     + " · ".join(f"{html.escape(a)} {d}" for a, d in _news_effects(e["cur"], strong_eff)))
+    if stage in ("REVIEW", "UPDATE"):
+        notes = []
+        for sy in _NEWS_ASSETS:
+            p0, p1 = (rec.get("px") or {}).get(sy), (px_now or {}).get(sy)
+            if p0 and p1:
+                notes.append(f"{sy} {100.0 * (p1 - p0) / p0:+.2f}%")
+        L.append("📉 Price move since the pre-release snapshot: " + (" · ".join(notes) if notes else "not available (no fresh tick snapshot)"))
+    L += [_A_LINE,
+          "⚠️ Risk: wider spreads, liquidity gaps, slippage and whipsaw are common around this release. These are scenarios, not predictions or signals.",
+          "ℹ️ Impact confidence reflects the calendar's impact tag only; it is NOT a win rate.",
+          f"🔎 Source: economic-calendar feed (single feed" + (", <b>sources disagree on values</b>" if e.get("conflict") else ", no cross-check") + ") · reliability: scheduled-data feed, not a wire service · no breaking-news source used."]
+    return "\n".join(L)
+
+
+def _news_subs():
+    out = set()
+    try:
+        with _pro_db() as con:
+            for tbl in ("instant_monitor_subscriptions", "alert_subscriptions"):
+                try:
+                    out |= {int(c) for (c,) in con.execute(f"SELECT chat_id FROM {tbl} WHERE active=1").fetchall() if is_admin(c) or int(c) < 0}
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    try:
+        out |= {int(c) for c, _sy in _registry_subs(NEWS_TOPIC_CATEGORY)}
+    except Exception:
+        pass
+    return sorted(out)
+
+
+def _news_send(e, stage, stage_key, text, chats=None):
+    """Once per (event, stage_key, chat). Claim first, roll back when Telegram refuses."""
+    n = 0
+    for chat in (_news_subs() if chats is None else chats):
+        with _pro_db() as con:
+            claimed = con.execute("INSERT OR IGNORE INTO news_notifications(event_key,stage,chat_id,ts) VALUES(?,?,?,?)",
+                                  (e["key"], stage_key, chat, time.time())).rowcount == 1
+        if not claimed:
+            continue
+        ok = False
+        try:
+            res = _topic_send(NEWS_TOPIC_CATEGORY, chat_id=chat, text=text, parse_mode="HTML")
+            ok = bool(res and res.get("ok"))
+        except Exception as exc:
+            print("V29.18 news send error:", type(exc).__name__, exc)
+        if ok:
+            n += 1
+        else:
+            with _pro_db() as con:
+                con.execute("DELETE FROM news_notifications WHERE event_key=? AND stage=? AND chat_id=?", (e["key"], stage_key, chat))
+    return n
+
+
+def _news_pass(now=None, rows=None, chats=None):
+    """One scan. -> list of (event_key, stage_key, chats_sent)."""
+    _mx_db_ready()
+    now = now or time.time()
+    done = []
+    for e in _news_collect(now, rows):
+        mins = (float(e["ts"]) - now) / 60.0
+        since = -mins
+        rec = _news_db_event(e, now)
+        # ---- PRE-RELEASE
+        if 0 <= mins <= NEWS_TOPIC_PRE_MIN:
+            px = {sy: _news_px(sy) for sy in _NEWS_ASSETS}
+            px = {k: v for k, v in px.items() if v}
+            with _pro_db() as con:
+                con.execute("UPDATE news_events SET px_pre=COALESCE(px_pre,?), last_hash=COALESCE(last_hash,?) WHERE event_key=?",
+                            (json.dumps(px), _news_hash(e), e["key"]))
+            n = _news_send(e, "PRE", "PRE", news_text(e, "PRE", {"px": px}), chats)
+            done.append((e["key"], "PRE", n))
+            continue
+        # ---- REVIEW / UPDATE
+        if NEWS_TOPIC_REVIEW_MIN <= since <= NEWS_TOPIC_REVIEW_MAX_MIN:
+            try:
+                px0 = json.loads(rec.get("px_pre") or "{}")
+            except Exception:
+                px0 = {}
+            px_now = {sy: _news_px(sy) for sy in _NEWS_ASSETS}
+            px_now = {k: v for k, v in px_now.items() if v}
+            with _pro_db() as con:
+                sent_review = con.execute("SELECT 1 FROM news_notifications WHERE event_key=? AND stage='REVIEW' LIMIT 1", (e["key"],)).fetchone()
+            h = _news_hash(e)
+            with _pro_db() as con:
+                con.execute("UPDATE news_events SET actual=COALESCE(?,actual) WHERE event_key=?", (e.get("actual") if e.get("actual") not in (None, "", "-") else None, e["key"]))
+            if not sent_review:
+                n = _news_send(e, "REVIEW", "REVIEW", news_text(e, "REVIEW", {"px": px0}, px_now), chats)
+                with _pro_db() as con:
+                    con.execute("UPDATE news_events SET last_hash=? WHERE event_key=?", (h, e["key"]))
+                done.append((e["key"], "REVIEW", n))
+            elif rec.get("last_hash") and rec["last_hash"] != h:        # material change: forecast/previous/actual moved
+                n = _news_send(e, "UPDATE", "UPDATE:" + h, news_text(e, "UPDATE", {"px": px0}, px_now), chats)
+                with _pro_db() as con:
+                    con.execute("UPDATE news_events SET last_hash=? WHERE event_key=?", (h, e["key"]))
+                done.append((e["key"], "UPDATE:" + h, n))
+    with _pro_db() as con:
+        con.execute("DELETE FROM news_notifications WHERE ts<?", (time.time() - 30 * 86400,))     # claims are stamped with wall-clock time
+        con.execute("DELETE FROM news_events WHERE first_seen<?", (time.time() - 30 * 86400,))
+    return done
+
+
+def _news_topic_loop():
+    _TG_CTX.v = {"alert_worker": True, "worker": "news"}
+    print(f"V29.18 Topic Alert news (calendar only) · pre {NEWS_TOPIC_PRE_MIN:g} min · review +{NEWS_TOPIC_REVIEW_MIN:g} min · impacts {','.join(NEWS_TOPIC_IMPACTS)} · topic={NEWS_TOPIC_CATEGORY}")
+    while True:
+        try:
+            d = _news_pass()
+            _NEWS_MON.update(passes=_NEWS_MON["passes"] + 1, sent=_NEWS_MON["sent"] + sum(x[2] for x in d), last=time.time(), err="")
+        except Exception as exc:
+            _NEWS_MON["err"] = f"{type(exc).__name__}: {str(exc)[:80]}"
+            print("V29.18 news loop error:", _NEWS_MON["err"])
+        time.sleep(NEWS_TOPIC_SCAN_S)
+
+
+_V2918_PREV_MAIN = main
+
+
+def main():
+    if NEWS_TOPIC_ON and not _NEWS_MON["started"]:
+        _NEWS_MON["started"] = True
+        threading.Thread(target=_news_topic_loop, name="v2918-news-topic", daemon=True).start()
+    return _V2918_PREV_MAIN()
+
+
+def _news_status_text():
+    rows, err = _news_fetch()
+    ev = _news_collect(rows=rows)
+    upcoming = [e for e in ev if e["ts"] >= time.time() - 3600][:6]
+    L = ["📰 <b>NEWS / TOPIC ALERT STATUS</b>",
+         f"Mode <b>{'ON' if NEWS_TOPIC_ON else 'OFF'}</b> (calendar only) · topic {NEWS_TOPIC_CATEGORY} · impacts {','.join(NEWS_TOPIC_IMPACTS)} · pre {NEWS_TOPIC_PRE_MIN:g} min · review +{NEWS_TOPIC_REVIEW_MIN:g} min",
+         f"Calendar rows {len(rows or [])}" + (f" · feed error: {html.escape(str(err))}" if err else " · feed OK"),
+         f"Loop passes {_NEWS_MON['passes']} · messages sent {_NEWS_MON['sent']}" + (f" · last error {html.escape(_NEWS_MON['err'])}" if _NEWS_MON["err"] else "")]
+    for e in upcoming:
+        L.append(f"• {datetime.fromtimestamp(e['ts'], timezone.utc).strftime('%d %H:%M')}Z {e['cur']} {html.escape(e['title'][:40])} (F {e.get('forecast')} / P {e.get('previous')})")
+    L.append("<i>The feed has no 'actual' value, so post-release readings stay UNCONFIRMED. No breaking-news source is used.</i>")
+    return "\n".join(L)
+
+
+_V2911_CMDS["/news_status"] = _news_status_text
+BUILD_VERSION = "V29.18 TOPIC ALERT NEWS · " + BUILD_VERSION
+BUILD_LOG = [("V29.18", "Topic Alert: calendar-only institutional news (15 min pre-release, release review, material-change update, once-only persisted, rule-based scenarios, "
+              "Actual shown only when provided)")] + BUILD_LOG
+
+
+# ==========================================================================================================
+# V29.19 · LILY AUTO CHART OVERLAY + PINE SCRIPT GENERATOR
+#
+#   Overlay model (pure Python, deterministic, no network): from the candles that Lily already holds it derives
+#     swings HH/HL/LH/LL, BOS / CHoCH, EQH / EQL, BSL / SSL (un-swept swing liquidity), PDH/PDL/PWH/PWL (only when the
+#     candle history really covers the previous day/week), Asia range, premium/discount, and FVG / Order Block /
+#     Breaker zones with a LIFECYCLE: ACTIVE -> TESTED -> MITIGATED -> INVALIDATED | EXPIRED (+ rejection count).
+#   The existing V29.4 matplotlib renderer draws it (this patch only feeds it extra zones/levels; LILY_AUTO_OVERLAY=0 disables).
+#   /pine [SYMBOL] [TF] sends a TradingView Pine Script v5 indicator that computes the same concepts ON TRADINGVIEW.
+#
+#   HONESTY: the Pine script is generated text. It was NOT compiled or run on TradingView in this build environment
+#   (no TradingView, no Pine compiler here). Only a structural lint is run on it. Load it in TradingView's Pine Editor
+#   and fix any compile message before relying on it. The drawing is a visual aid; Entry/SL/TP stay with the Python engines.
+# ==========================================================================================================
+# ---- Symmetry fix for the V29.4 structure scan: a candle that is BOTH a swing high and a swing low used to be
+#      ordered H-before-L always, so a mirrored chart could read BOS as CHoCH. The pair is now ordered so that it
+#      alternates with the previously kept pivot (mirror-safe). Everything else is unchanged.
+def _v294_structure(h, l, cl, left=3):
+    """Swing labels + BOS/CHoCH. Returns (labels[(i,price,'H'|'L',tag)], events[(kind,level,i0,i1,'UP'|'DN')], trend)."""
+    n = len(cl)
+    raw = []
+    for i in range(left, n - left):
+        wh = h[i - left:i + left + 1]
+        wl = l[i - left:i + left + 1]
+        if h[i] >= wh.max() and h[i] > wh.min():
+            raw.append((i, float(h[i]), "H"))
+        if l[i] <= wl.min() and l[i] < wl.max():
+            raw.append((i, float(l[i]), "L"))
+    raw.sort(key=lambda p: (p[0], p[2]))
+    ordered, k = [], 0
+    while k < len(raw):
+        grp = [raw[k]]
+        while k + 1 < len(raw) and raw[k + 1][0] == raw[k][0]:
+            k += 1
+            grp.append(raw[k])
+        k += 1
+        if len(grp) == 2:
+            last_t = ordered[-1][2] if ordered else None
+            if last_t == "H":
+                grp.sort(key=lambda p: p[2] != "L")               # L first, so the sequence alternates
+            elif last_t == "L":
+                grp.sort(key=lambda p: p[2] != "H")
+            else:                                                  # no history: the pivot closer to the bar's close goes last
+                grp.sort(key=lambda p: 0 if p[2] == "H" else 1)
+        ordered.extend(grp)
+    clean = []
+    for p in ordered:                                               # keep alternating H/L, the most extreme of a run
+        if clean and clean[-1][2] == p[2]:
+            if (p[2] == "H" and p[1] >= clean[-1][1]) or (p[2] == "L" and p[1] <= clean[-1][1]):
+                clean[-1] = p
+        else:
+            clean.append(p)
+    labels, last_h, last_l = [], None, None
+    for i, pr, t in clean:
+        if t == "H":
+            tag = None if last_h is None else ("HH" if pr > last_h else "LH")
+            last_h = pr
+        else:
+            tag = None if last_l is None else ("HL" if pr > last_l else "LL")
+            last_l = pr
+        labels.append((i, pr, t, tag))
+    conf = sorted((i + left, i, pr, t) for i, pr, t, _tag in labels)
+    events, trend, ph, pl, ci = [], 0, None, None, 0
+    for k in range(n):
+        while ci < len(conf) and conf[ci][0] <= k:
+            _c, i, pr, t = conf[ci]
+            if t == "H":
+                ph = (i, pr)
+            else:
+                pl = (i, pr)
+            ci += 1
+        if ph is not None and cl[k] > ph[1]:
+            events.append(("CHoCH" if trend < 0 else "BOS", ph[1], ph[0], k, "UP"))
+            trend, ph = 1, None
+        elif pl is not None and cl[k] < pl[1]:
+            events.append(("CHoCH" if trend > 0 else "BOS", pl[1], pl[0], k, "DN"))
+            trend, pl = -1, None
+    return labels, events, trend
+
+
+LILY_AUTO_OVERLAY = (os.environ.get("LILY_AUTO_OVERLAY") or "1").strip().lower() in ("1", "true", "yes", "on")
+OVERLAY_ZONE_MAX_AGE = max(20, int(os.environ.get("OVERLAY_ZONE_MAX_AGE") or 120))
+_OV_RANK = {"ACTIVE": 0, "TESTED": 1, "MITIGATED": 2, "INVALIDATED": 3}
+
+
+def _ov_zone_life(direction, lo, hi, start, o, h, l, c, max_age=None):
+    """Lifecycle of a zone from candle `start` onward. -> (state, rejections, invalidated_at_index|None).
+    BUY zone: price is expected to hold ABOVE it. SELL zone: BELOW it. Same rules mirrored."""
+    max_age = OVERLAY_ZONE_MAX_AGE if max_age is None else max_age
+    n, state, rej, inv_at, touched = len(c), "ACTIVE", 0, None, False
+    buy = direction == "BUY"
+    for k in range(max(0, start), n):
+        if (buy and c[k] < lo) or ((not buy) and c[k] > hi):
+            return "INVALIDATED", rej, k
+        entered = (l[k] <= hi) if buy else (h[k] >= lo)
+        if entered:
+            touched = True
+            if (buy and c[k] > hi) or ((not buy) and c[k] < lo):
+                rej += 1                                            # wick into the zone, close back out = rejection
+            far = (l[k] <= lo) if buy else (h[k] >= hi)
+            cand = "MITIGATED" if far else "TESTED"
+            if _OV_RANK[cand] > _OV_RANK[state]:
+                state = cand
+    if state == "ACTIVE" and not touched and (n - 1 - start) > max_age:
+        state = "EXPIRED"
+    return state, rej, inv_at
+
+
+def _ov_utc(c):
+    ts = _lyli_time_seconds(getattr(c, "ts", None))
+    return time.gmtime(ts) if ts else None
+
+
+def lily_overlay_model(candles, timeframe="M15", live_price=None):
+    """Pure overlay model. Candle objects need .open .high .low .close .ts. Indices are positions in `candles`."""
+    import numpy as _np
+    cs = list(candles or [])
+    n = len(cs)
+    if n < 30:
+        raise ValueError("Not enough candles for overlay")
+    o = _np.array([float(x.open) for x in cs]); h = _np.array([float(x.high) for x in cs])
+    l = _np.array([float(x.low) for x in cs]); c = _np.array([float(x.close) for x in cs])
+    atr = _v294_atr(h, l, c, 14) or float((h - l).mean()) or 1.0
+    live = float(live_price) if live_price is not None else float(c[-1])
+    labels, events, trend = _v294_structure(h, l, c, left=3 if n >= 60 else 2)
+    zones, levels, omitted = [], [], []
+
+    # ---- Order blocks from structure breaks (last opposite candle at the impulse origin) + breakers
+    for kind, lvl, i0, i1, dr in events[-6:]:
+        try:
+            seg = range(int(i0), int(i1) + 1)
+            if dr == "UP":
+                m = min(seg, key=lambda k: (l[k], k))
+                j = next((k for k in range(m, max(-1, m - 4), -1) if c[k] < o[k]), m)
+                direction = "BUY"
+            else:
+                m = min(seg, key=lambda k: (-h[k], k))
+                j = next((k for k in range(m, max(-1, m - 4), -1) if c[k] > o[k]), m)
+                direction = "SELL"
+            lo, hi = float(l[j]), float(h[j])
+            state, rej, inv_at = _ov_zone_life(direction, lo, hi, int(i1) + 1, o, h, l, c)
+            zones.append({"name": "OB", "kind": "OB", "direction": direction, "low": lo, "high": hi, "index": int(j),
+                          "state": state, "rejections": rej, "src": kind})
+            if state == "INVALIDATED" and inv_at is not None:               # a broken OB flips into a Breaker block
+                bd = "SELL" if direction == "BUY" else "BUY"
+                bs, brej, _x = _ov_zone_life(bd, lo, hi, inv_at + 1, o, h, l, c)
+                zones.append({"name": "BRK", "kind": "BRK", "direction": bd, "low": lo, "high": hi, "index": int(inv_at),
+                              "state": bs, "rejections": brej, "src": kind})
+        except Exception:
+            continue
+
+    # ---- Fair value gaps
+    min_gap = atr * 0.1
+    for i in range(2, n):
+        if l[i] > h[i - 2] and c[i - 1] > o[i - 1] and (l[i] - h[i - 2]) > min_gap:
+            lo, hi, d = float(h[i - 2]), float(l[i]), "BUY"
+        elif h[i] < l[i - 2] and c[i - 1] < o[i - 1] and (l[i - 2] - h[i]) > min_gap:
+            lo, hi, d = float(h[i]), float(l[i - 2]), "SELL"
+        else:
+            continue
+        state, rej, _x = _ov_zone_life(d, lo, hi, i + 1, o, h, l, c)
+        zones.append({"name": "FVG", "kind": "FVG", "direction": d, "low": lo, "high": hi, "index": i - 2,
+                      "state": state, "rejections": rej, "src": "gap"})
+
+    # ---- BSL / SSL: swing liquidity not yet swept
+    for i, pr, t, _tag in labels[-10:]:
+        swept = bool((h[i + 1:] > pr).any()) if t == "H" else bool((l[i + 1:] < pr).any())
+        if swept:
+            continue
+        if t == "H" and pr > live:
+            levels.append({"name": "BSL", "price": float(pr), "kind": "BSL", "index": int(i)})
+        elif t == "L" and pr < live:
+            levels.append({"name": "SSL", "price": float(pr), "kind": "SSL", "index": int(i)})
+    bsl = sorted([x for x in levels if x["kind"] == "BSL"], key=lambda x: x["price"])[:2]
+    ssl = sorted([x for x in levels if x["kind"] == "SSL"], key=lambda x: -x["price"])[:2]
+    levels = bsl + ssl
+
+    # ---- PDH/PDL/PWH/PWL — only if the history really covers that day/week (never guessed)
+    tms = [_ov_utc(x) for x in cs]
+    if all(tms):
+        days = [(t.tm_year, t.tm_yday) for t in tms]
+        weeks = [datetime(t.tm_year, t.tm_mon, t.tm_mday).isocalendar()[:2] for t in tms]
+        for nm_h, nm_l, keys in (("PDH", "PDL", days), ("PWH", "PWL", weeks)):
+            uniq = list(dict.fromkeys(keys))
+            if len(uniq) < 3:
+                omitted.append(f"{nm_h}/{nm_l}: history does not cover a full previous period")
+                continue
+            prev = uniq[-2]                                         # uniq[0] may be partial; uniq[-2] needs a period before it
+            idx = [i for i, k in enumerate(keys) if k == prev]
+            levels.append({"name": nm_h, "price": float(h[idx].max()), "kind": nm_h})
+            levels.append({"name": nm_l, "price": float(l[idx].min()), "kind": nm_l})
+        if timeframe in ("M1", "M5", "M15", "M30", "H1"):
+            today = days[-1]
+            a = [i for i, (k, t) in enumerate(zip(days, tms)) if k == today and 0 <= t.tm_hour < 7]
+            if len(a) >= 3:
+                levels.append({"name": "ASIA H", "price": float(h[a].max()), "kind": "ASIA"})
+                levels.append({"name": "ASIA L", "price": float(l[a].min()), "kind": "ASIA"})
+    else:
+        omitted.append("PDH/PDL/PWH/PWL/ASIA: candle timestamps unavailable")
+
+    w = min(n, 80)
+    rhi, rlo = float(h[-w:].max()), float(l[-w:].min())
+    return {"zones": zones, "levels": levels, "events": events, "trend": trend, "atr": float(atr), "omitted": omitted,
+            "range": {"high": rhi, "low": rlo, "eq": (rhi + rlo) / 2.0},
+            "swing_labels": [(int(i), float(p), t, tag) for i, p, t, tag in labels]}
+
+
+_OV_LEVEL_COLORS = {"PDH": "#f0b90b", "PDL": "#f0b90b", "PWH": "#e8832a", "PWL": "#e8832a", "BSL": "#d78a2f", "SSL": "#4aa3a2", "ASIA": "#7a8cff"}
+
+
+def _ov_merge_for_render(candles, zones, levels, timeframe, live_price, window):
+    """Add overlay zones/levels the caller did not supply. Only ACTIVE/TESTED zones are drawn (the lifecycle rest is counted)."""
+    mdl = lily_overlay_model(candles, timeframe, live_price)
+    off = max(0, len(candles) - window)
+    zs, lv = list(zones or []), list(levels or [])
+    def overlaps(a, b):
+        lo, hi = max(a["low"], float(b["low"])), min(a["high"], float(b["high"]))
+        return hi > lo and (hi - lo) >= 0.5 * min(a["high"] - a["low"], float(b["high"]) - float(b["low"]) or 1e-12)
+    drawn = 0
+    for z in mdl["zones"]:
+        if z["state"] not in ("ACTIVE", "TESTED"):
+            continue
+        if any(isinstance(g, dict) and g.get("high") is not None and str(g.get("direction")) == z["direction"] and overlaps(z, g) for g in zs):
+            continue
+        zz = dict(z)
+        zz["index"] = max(0, z["index"] - off)
+        zz["name"] = f"{z['kind']}{' ' + z['state'] if z['state'] != 'ACTIVE' else ''}" + (f" R{z['rejections']}" if z["rejections"] else "")
+        zs.append(zz)
+        drawn += 1
+    have = [float(x["price"]) for x in lv if isinstance(x, dict) and x.get("price") is not None]
+    tol = mdl["atr"] * 0.2
+    for x in mdl["levels"]:
+        if any(abs(x["price"] - p) <= tol for p in have):
+            continue
+        lv.append({"name": x["name"], "price": x["price"], "color": _OV_LEVEL_COLORS.get(x["kind"])})
+    life = {}
+    for z in mdl["zones"]:
+        life[z["state"]] = life.get(z["state"], 0) + 1
+    return zs, lv, mdl, life
+
+
+_V2919_PREV_TV_RENDER = _v29_tv_render_locked
+
+
+def _v29_tv_render_locked(symbol, timeframe, candles, source="Deriv", live_price=None, plan=None,
+                          zones=None, levels=None, footer="", path=None, max_candles=None):
+    if LILY_AUTO_OVERLAY:
+        try:
+            window = min(len(candles), max_candles or V29_TV_CANDLES)
+            zones, levels, mdl, life = _ov_merge_for_render(candles, zones, levels, timeframe, live_price, window)
+            footer = (footer or "Render only · Entry/SL/TP come from the Python engine, not from this drawing") + \
+                     " · overlay zones: " + (", ".join(f"{k} {v}" for k, v in sorted(life.items())) or "none")
+        except Exception as exc:
+            print("V29.19 overlay skipped:", type(exc).__name__, exc)
+    return _V2919_PREV_TV_RENDER(symbol, timeframe, candles, source, live_price, plan, zones, levels, footer, path, max_candles)
+
+
+# ------------------------------------------------------------------------------------------------------
+# Pine Script v5 generator (TradingView). Computes the concepts itself on TradingView; embeds no price data.
+# ------------------------------------------------------------------------------------------------------
+_PINE_TEMPLATE = r'''//@version=5
+// MATHAZZ SMC Overlay - @@SYM@@ @@TF@@ (generated @@STAMP@@)
+// Visual aid only. NOT a signal and NOT financial advice. Entry/SL/TP are produced by the bot, not by this script.
+// Generated text: not compiled by the bot. Paste into the Pine Editor, press "Add to chart" and fix any compile message.
+indicator("MATHAZZ SMC Overlay @@SYM@@", overlay=true, max_boxes_count=200, max_lines_count=200, max_labels_count=200)
+
+swLen     = input.int(@@SWING@@, "Swing length", minval=2, maxval=20)
+showStr   = input.bool(true, "Structure: HH/HL/LH/LL, BOS, CHoCH")
+showEq    = input.bool(true, "EQH / EQL")
+showLiq   = input.bool(true, "BSL / SSL")
+showFvg   = input.bool(true, "FVG")
+showOb    = input.bool(true, "Order blocks and Breakers")
+showPd    = input.bool(true, "PDH / PDL / PWH / PWL")
+showSes   = input.bool(true, "Sessions (UTC)")
+showPrem  = input.bool(true, "Premium / Discount")
+maxAge    = input.int(@@MAXAGE@@, "Zone expiry (bars, untouched)", minval=20)
+eqTol     = input.float(0.15, "EQ tolerance (x ATR)", minval=0.02, step=0.01)
+
+atr = ta.atr(14)
+ph = ta.pivothigh(high, swLen, swLen)
+pl = ta.pivotlow(low, swLen, swLen)
+
+var float lastHigh = na
+var float lastLow = na
+var int lastHighBar = na
+var int lastLowBar = na
+var float prevHighPiv = na
+var float prevLowPiv = na
+var int trend = 0
+var bool highBroken = true
+var bool lowBroken = true
+var line bslLine = na
+var line sslLine = na
+
+var obBox = array.new_box()
+var obDir = array.new_int()
+var obKind = array.new_int()
+var obSt = array.new_int()
+var fvBox = array.new_box()
+var fvDir = array.new_int()
+var fvKind = array.new_int()
+var fvSt = array.new_int()
+
+// zone lifecycle: 0 ACTIVE -> 1 TESTED -> 2 MITIGATED -> invalidated (OB flips to Breaker once, then removed) | expired
+manage(bx, dr, kd, st, flip, tag) =>
+    int cnt = array.size(bx)
+    if cnt > 0
+        for i = cnt - 1 to 0
+            box b = array.get(bx, i)
+            int d = array.get(dr, i)
+            float top = box.get_top(b)
+            float bot = box.get_bottom(b)
+            bool dead = (d == 1 and close < bot) or (d == -1 and close > top)
+            if dead
+                if flip and array.get(kd, i) == 0
+                    array.set(kd, i, 1)
+                    array.set(dr, i, -d)
+                    array.set(st, i, 0)
+                    box.set_bgcolor(b, d == 1 ? color.new(color.red, 85) : color.new(color.green, 85))
+                    box.set_border_color(b, color.orange)
+                    box.set_text(b, "BRK")
+                else
+                    box.delete(b)
+                    array.remove(bx, i)
+                    array.remove(dr, i)
+                    array.remove(kd, i)
+                    array.remove(st, i)
+            else
+                int s = array.get(st, i)
+                bool entered = d == 1 ? low <= top : high >= bot
+                bool far = d == 1 ? low <= bot : high >= top
+                if far and s < 2
+                    array.set(st, i, 2)
+                    box.set_text(b, array.get(kd, i) == 1 ? "BRK MIT" : tag + " MIT")
+                else if entered and s < 1
+                    array.set(st, i, 1)
+                    box.set_text(b, array.get(kd, i) == 1 ? "BRK TESTED" : tag + " TESTED")
+                else if s == 0 and bar_index - box.get_left(b) > maxAge
+                    box.delete(b)
+                    array.remove(bx, i)
+                    array.remove(dr, i)
+                    array.remove(kd, i)
+                    array.remove(st, i)
+    0
+
+x1 = manage(obBox, obDir, obKind, obSt, true, "OB")
+x2 = manage(fvBox, fvDir, fvKind, fvSt, false, "FVG")
+
+// ---- swings, EQH/EQL, BSL/SSL
+if not na(ph)
+    float pv = high[swLen]
+    int pb = bar_index - swLen
+    if showStr and not na(prevHighPiv)
+        label.new(pb, pv, pv > prevHighPiv ? "HH" : "LH", style=label.style_label_down, color=color.new(color.gray, 100), textcolor=pv > prevHighPiv ? color.green : color.red, size=size.tiny)
+    if showEq and not na(prevHighPiv) and math.abs(pv - prevHighPiv) <= atr * eqTol
+        label.new(pb, pv, "EQH", style=label.style_label_down, color=color.new(color.gray, 100), textcolor=color.gray, size=size.tiny)
+    prevHighPiv := pv
+    lastHigh := pv
+    lastHighBar := pb
+    highBroken := false
+    if showLiq
+        if not na(bslLine)
+            line.delete(bslLine)
+        bslLine := line.new(pb, pv, bar_index, pv, extend=extend.right, color=color.new(color.orange, 30), style=line.style_dotted)
+        label.new(pb, pv, "BSL", style=label.style_none, textcolor=color.orange, size=size.tiny)
+
+if not na(pl)
+    float pv = low[swLen]
+    int pb = bar_index - swLen
+    if showStr and not na(prevLowPiv)
+        label.new(pb, pv, pv > prevLowPiv ? "HL" : "LL", style=label.style_label_up, color=color.new(color.gray, 100), textcolor=pv > prevLowPiv ? color.green : color.red, size=size.tiny)
+    if showEq and not na(prevLowPiv) and math.abs(pv - prevLowPiv) <= atr * eqTol
+        label.new(pb, pv, "EQL", style=label.style_label_up, color=color.new(color.gray, 100), textcolor=color.gray, size=size.tiny)
+    prevLowPiv := pv
+    lastLow := pv
+    lastLowBar := pb
+    lowBroken := false
+    if showLiq
+        if not na(sslLine)
+            line.delete(sslLine)
+        sslLine := line.new(pb, pv, bar_index, pv, extend=extend.right, color=color.new(color.teal, 30), style=line.style_dotted)
+        label.new(pb, pv, "SSL", style=label.style_none, textcolor=color.teal, size=size.tiny)
+
+// liquidity swept: stop extending the line
+if not na(bslLine) and high > line.get_y1(bslLine)
+    line.set_extend(bslLine, extend.none)
+    line.set_x2(bslLine, bar_index)
+    bslLine := na
+if not na(sslLine) and low < line.get_y1(sslLine)
+    line.set_extend(sslLine, extend.none)
+    line.set_x2(sslLine, bar_index)
+    sslLine := na
+
+// ---- BOS / CHoCH (close beyond the last swing) + order block at the impulse origin
+bullBreak = not highBroken and close > lastHigh
+bearBreak = not lowBroken and close < lastLow
+
+if bullBreak
+    string kind = trend < 0 ? "CHoCH" : "BOS"
+    if showStr
+        line.new(lastHighBar, lastHigh, bar_index, lastHigh, color=trend < 0 ? color.purple : color.blue, style=line.style_dashed)
+        label.new(int(math.round((lastHighBar + bar_index) / 2.0)), lastHigh, kind, style=label.style_label_down, color=color.new(color.gray, 100), textcolor=trend < 0 ? color.purple : color.blue, size=size.tiny)
+    if showOb
+        int span = math.min(bar_index - lastHighBar, 200)
+        float mn = low
+        int mi = 0
+        for i = 0 to span
+            if low[i] < mn
+                mn := low[i]
+                mi := i
+        int jj = mi
+        for k = mi + 3 to mi
+            if close[k] < open[k]
+                jj := k
+        box ob = box.new(bar_index - jj, high[jj], bar_index + 1, low[jj], border_color=color.green, bgcolor=color.new(color.green, 85), extend=extend.right, text="OB", text_size=size.tiny, text_color=color.green)
+        array.push(obBox, ob)
+        array.push(obDir, 1)
+        array.push(obKind, 0)
+        array.push(obSt, 0)
+    trend := 1
+    highBroken := true
+
+if bearBreak
+    string kind = trend > 0 ? "CHoCH" : "BOS"
+    if showStr
+        line.new(lastLowBar, lastLow, bar_index, lastLow, color=trend > 0 ? color.purple : color.blue, style=line.style_dashed)
+        label.new(int(math.round((lastLowBar + bar_index) / 2.0)), lastLow, kind, style=label.style_label_up, color=color.new(color.gray, 100), textcolor=trend > 0 ? color.purple : color.blue, size=size.tiny)
+    if showOb
+        int span = math.min(bar_index - lastLowBar, 200)
+        float mx = high
+        int mi = 0
+        for i = 0 to span
+            if high[i] > mx
+                mx := high[i]
+                mi := i
+        int jj = mi
+        for k = mi + 3 to mi
+            if close[k] > open[k]
+                jj := k
+        box ob = box.new(bar_index - jj, high[jj], bar_index + 1, low[jj], border_color=color.red, bgcolor=color.new(color.red, 85), extend=extend.right, text="OB", text_size=size.tiny, text_color=color.red)
+        array.push(obBox, ob)
+        array.push(obDir, -1)
+        array.push(obKind, 0)
+        array.push(obSt, 0)
+    trend := -1
+    lowBroken := true
+
+// ---- FVG
+bullFvg = low > high[2] and close[1] > open[1] and (low - high[2]) > atr * 0.1
+bearFvg = high < low[2] and close[1] < open[1] and (low[2] - high) > atr * 0.1
+if showFvg and bullFvg
+    box fb = box.new(bar_index - 2, low, bar_index, high[2], border_color=color.new(color.green, 40), bgcolor=color.new(color.green, 88), extend=extend.right, text="FVG", text_size=size.tiny, text_color=color.green)
+    array.push(fvBox, fb)
+    array.push(fvDir, 1)
+    array.push(fvKind, 0)
+    array.push(fvSt, 0)
+if showFvg and bearFvg
+    box fb = box.new(bar_index - 2, low[2], bar_index, high, border_color=color.new(color.red, 40), bgcolor=color.new(color.red, 88), extend=extend.right, text="FVG", text_size=size.tiny, text_color=color.red)
+    array.push(fvBox, fb)
+    array.push(fvDir, -1)
+    array.push(fvKind, 0)
+    array.push(fvSt, 0)
+
+// ---- previous day / week levels
+[pdh, pdl] = request.security(syminfo.tickerid, "D", [high[1], low[1]], lookahead=barmerge.lookahead_on)
+[pwh, pwl] = request.security(syminfo.tickerid, "W", [high[1], low[1]], lookahead=barmerge.lookahead_on)
+plot(showPd ? pdh : na, "PDH", color=color.yellow, linewidth=1, style=plot.style_stepline)
+plot(showPd ? pdl : na, "PDL", color=color.yellow, linewidth=1, style=plot.style_stepline)
+plot(showPd ? pwh : na, "PWH", color=color.orange, linewidth=1, style=plot.style_stepline)
+plot(showPd ? pwl : na, "PWL", color=color.orange, linewidth=1, style=plot.style_stepline)
+
+// ---- sessions (UTC): Asia 00-07, London 07-13, New York 13-21
+asiaS = not na(time(timeframe.period, "0000-0700", "UTC"))
+lonS = not na(time(timeframe.period, "0700-1300", "UTC"))
+nyS = not na(time(timeframe.period, "1300-2100", "UTC"))
+bgcolor(showSes and asiaS ? color.new(color.blue, 94) : na, title="Asia")
+bgcolor(showSes and lonS ? color.new(color.orange, 94) : na, title="London")
+bgcolor(showSes and nyS ? color.new(color.green, 94) : na, title="New York")
+
+// ---- premium / discount of the last 80 bars
+rHi = ta.highest(high, 80)
+rLo = ta.lowest(low, 80)
+eqv = (rHi + rLo) / 2
+pHi = plot(showPrem ? rHi : na, "Range high", color=na)
+pEq = plot(showPrem ? eqv : na, "EQ 50%", color=color.new(color.gray, 40))
+pLo = plot(showPrem ? rLo : na, "Range low", color=na)
+fill(pHi, pEq, color=color.new(color.red, 94), title="Premium")
+fill(pEq, pLo, color=color.new(color.green, 94), title="Discount")
+'''
+
+
+def pine_generate(symbol="XAUUSD", timeframe="M15"):
+    sym = str(symbol or "XAUUSD").upper()
+    if sym not in SYMBOLS_MAP:
+        raise ValueError(f"unknown symbol {sym}")
+    swing = 3 if timeframe in ("M1", "M5", "M15", "M30", "H1") else 2
+    return (_PINE_TEMPLATE.replace("@@SYM@@", sym).replace("@@TF@@", str(timeframe)).replace("@@SWING@@", str(swing))
+            .replace("@@MAXAGE@@", str(OVERLAY_ZONE_MAX_AGE)).replace("@@STAMP@@", time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())))
+
+
+def pine_lint(src):
+    """STRUCTURAL lint only (not a compiler): returns a list of problems."""
+    problems, lines = [], src.split("\n")
+    if not lines[0].startswith("//@version=5"):
+        problems.append("first line must be //@version=5")
+    if not any(x.startswith("indicator(") for x in lines):
+        problems.append("missing indicator()")
+    if "\t" in src:
+        problems.append("tab character")
+    if src.count("(") != src.count(")") or src.count("[") != src.count("]"):
+        problems.append("unbalanced brackets")
+    if "@@" in src:
+        problems.append("unreplaced placeholder")
+    in_block_indent = []
+    for no, ln in enumerate(lines, 1):
+        if ln.strip() and not ln.lstrip().startswith("//"):
+            ind = len(ln) - len(ln.lstrip(" "))
+            if ind % 4:
+                problems.append(f"line {no}: indent not a multiple of 4")
+            if ind > 0 and re.match(r"\s*(plot|fill|bgcolor|hline|plotshape|indicator)\(", ln):
+                problems.append(f"line {no}: plot/fill/bgcolor must be at global scope")
+    for no, ln in enumerate(lines, 1):
+        if re.search(r"\b(if|for|while)\b", ln) and ln.strip().endswith(":"):
+            problems.append(f"line {no}: Python-style colon")
+    return problems
+
+
+_V2919_PREV_HANDLE_UPDATE = handle_update
+
+
+def handle_update(update):
+    try:
+        m = (update or {}).get("message") or {}
+        txt = (m.get("text") or "").strip()
+        parts = txt.split()
+        cmd = parts[0].lower().split("@", 1)[0] if parts else ""
+        if cmd == "/pine":
+            uid = (m.get("from") or {}).get("id")
+            if uid is None or not is_admin(uid):
+                _v299_reply(m, "🔒 <b>ADMIN ONLY</b>")
+                return
+            sym = next((p.upper() for p in parts[1:] if p.upper() in SYMBOLS_MAP), "XAUUSD")
+            tf = next((p.upper() for p in parts[1:] if p.upper() in TIMEFRAMES), "M15") 
+            src = pine_generate(sym, tf)
+            probs = pine_lint(src)
+            out_dir = os.path.join(_lyli_tempfile.gettempdir(), "mathazz_pine")
+            os.makedirs(out_dir, exist_ok=True)
+            path = os.path.join(out_dir, f"mathazz_smc_{sym}_{tf}.pine")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(src)
+            chat_id = (m.get("chat") or {}).get("id")
+            _lyli_telegram_upload(chat_id, "sendDocument", "document", path,
+                                  f"📈 <b>MATHAZZ SMC Pine v5</b> · {sym} {tf}", _msg_thread(m))
+            _v299_reply(m, "📈 <b>Pine Script</b>\n1) TradingView → Pine Editor → paste the file → <b>Add to chart</b>.\n"
+                           "2) Fix any compile message it shows (this script was <b>not compiled</b> by the bot).\n"
+                           "3) It recomputes structure on TradingView; it is a visual aid, not a signal.\n"
+                           + ("Lint: structural checks passed." if not probs else "Lint notes: " + html.escape("; ".join(probs[:4]))))
+            return
+    except Exception:
+        traceback.print_exc()
+    return _V2919_PREV_HANDLE_UPDATE(update)
+
+
+BUILD_VERSION = "V29.19 LILY OVERLAY + PINE · " + BUILD_VERSION
+BUILD_LOG = [("V29.19", "Lily auto overlay (BSL/SSL, PDH/PDL/PWH/PWL, Asia, FVG/OB/Breaker lifecycle) fed to the V29.4 renderer; /pine generator (not compiled here)")] + BUILD_LOG
+
+
 # Start after all V29 wrappers have been defined.
 if __name__ == "__main__":
     main()
