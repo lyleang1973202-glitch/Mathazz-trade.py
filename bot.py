@@ -20350,6 +20350,10 @@ class _DerivFeed:
                         sym = (payload.get("echo_req") or {}).get("ticks")
                         _v273_log_once(("deriv-err", sym, code), f"V27.3 Deriv error {sym}: {code}: {msg}", 600)
                         if code == "RateLimit":
+                            try:
+                                DERIV_QUOTA.note_rate_limit()            # V29.20: shared cooldown, not just a local sleep
+                            except Exception:
+                                pass
                             time.sleep(5)
                         elif code not in ("InvalidSymbol", "MarketIsClosed", "AlreadySubscribed") and not got_tick:
                             raise RuntimeError(f"{code}: {msg}")          # endpoint problem -> try the other URL
@@ -29339,6 +29343,53 @@ def handle_update(update):
 
 BUILD_VERSION = "V29.19 LILY OVERLAY + PINE · " + BUILD_VERSION
 BUILD_LOG = [("V29.19", "Lily auto overlay (BSL/SSL, PDH/PDL/PWH/PWL, Asia, FVG/OB/Breaker lifecycle) fed to the V29.4 renderer; /pine generator (not compiled here)")] + BUILD_LOG
+
+
+# ==========================================================================================================
+# V29.20 · /forward_report — forward (paper) results by engine / symbol / model, with sample-size warnings.
+#   Read-only over master_setups and ictpro_setups. It reports counts and R only; it never claims a "win rate"
+#   as evidence below FORWARD_MIN_N closed setups per segment.
+#   Also: a Deriv RateLimit reply on the tick feed now starts the shared quota cooldown (was a bare 5 s sleep).
+# ==========================================================================================================
+FORWARD_MIN_N = max(5, int(os.environ.get("FORWARD_MIN_N") or 30))
+
+
+def _fwd_line(label, rows):
+    st = _perf_stats(rows)
+    if not st["n"]:
+        return f"• {label}: no closed setups"
+    flag = "" if st["n"] >= FORWARD_MIN_N else f" ⚠️ n<{FORWARD_MIN_N}: anecdote, not evidence"
+    return _perf_line(label, st) + flag
+
+
+def _forward_report_text():
+    _mx_db_ready()
+    with _pro_db() as con:
+        mrows = con.execute("SELECT engine,symbol,r_multiple,rr,closed_at FROM master_setups WHERE closed_at IS NOT NULL AND r_multiple IS NOT NULL").fetchall()
+        mopen = con.execute("SELECT COUNT(*) FROM master_setups WHERE closed_at IS NULL").fetchone()[0]
+        prows = con.execute("SELECT symbol,model,r_result,rr1,closed_at,outcome FROM ictpro_setups WHERE closed_at IS NOT NULL AND r_result IS NOT NULL").fetchall()
+        popen = con.execute("SELECT COUNT(*) FROM ictpro_setups WHERE closed_at IS NULL").fetchone()[0]
+        pcancel = con.execute("SELECT COUNT(*) FROM ictpro_setups WHERE closed_at IS NOT NULL AND r_result IS NULL").fetchone()[0]
+    L = ["📈 <b>FORWARD (PAPER) REPORT</b>", "━━━━━━━━━━━━━━", f"Open: Master {mopen} · ICT PRO {popen} · ICT PRO cancelled/expired (no R) {pcancel}", "<b>Master Engine</b>"]
+    for eng in ("MICRO", "MACRO"):
+        for sy in sorted({r[1] for r in mrows if r[0] == eng}):
+            L.append(_fwd_line(f"{eng} {sy}", [(r[2], r[3], r[4]) for r in mrows if r[0] == eng and r[1] == sy]))
+    if not mrows:
+        L.append("• nothing closed yet")
+    L.append("<b>ICT PRO strict</b>")
+    for sy in sorted({r[0] for r in prows}):
+        L.append(_fwd_line(sy, [(r[2], r[3], r[4]) for r in prows if r[0] == sy]))
+        for md in sorted({r[1] or "n/a" for r in prows if r[0] == sy}):
+            L.append("  " + _fwd_line(md, [(r[2], r[3], r[4]) for r in prows if r[0] == sy and (r[1] or "n/a") == md]))
+    if not prows:
+        L.append("• nothing closed yet")
+    L.append(f"ℹ️ Paper trades, no spread/slippage model. A segment needs ≥ {FORWARD_MIN_N} closed setups, over different market conditions, before any profitability claim.")
+    return "\n".join(L)
+
+
+_V2911_CMDS["/forward_report"] = _forward_report_text
+BUILD_VERSION = "V29.20 FORWARD REPORT · " + BUILD_VERSION
+BUILD_LOG = [("V29.20", "/forward_report (paper results by engine/symbol/model with sample-size flags); tick-feed RateLimit starts the shared quota cooldown")] + BUILD_LOG
 
 
 # Start after all V29 wrappers have been defined.
